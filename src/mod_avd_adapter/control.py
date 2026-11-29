@@ -23,6 +23,7 @@ from auto_mas_core.devices import (
     InstanceSettings,
 )
 from auto_mas_core.utils import file_lock, get_logger
+from PIL import Image
 
 from .avd import updater
 from .avd.components import manager_key_exe
@@ -305,6 +306,17 @@ class Control(EmulatorControl[ModAvdGame, ModAvdDevice]):
         async with self.operation_scope(self._operation):
             backend = await self.backend()
             await backend.install_apk(self.device(device_uid).info.index, path)
+
+    async def overview_statuses(self) -> dict[str, DeviceStatus]:
+        backend = await self.backend()
+        return {idx: info.status for idx, info in (await backend.getInfo(None)).items()}
+
+    def supports_preview(self, uid: UUID) -> bool:
+        return (self.installation_root(uid) / "extras" / "modavd_extras.dll").is_file()
+
+    async def preview_frame(self, uid: UUID) -> Image.Image:
+        backend = await self.backend()
+        return await backend.preview_frame(self.device(uid).info.index)
 
     async def device_info(self, uid: UUID) -> DeviceInfo:
         backend = await self.backend()
