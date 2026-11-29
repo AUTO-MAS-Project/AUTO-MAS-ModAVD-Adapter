@@ -49,6 +49,7 @@ from auto_mas_core.devices import (
 )
 from auto_mas_core.devices.process import runner as _utils_process_runner
 from auto_mas_core.utils import get_logger
+from PIL import Image
 
 from ..applaunch import (
     AppLaunchMixin,
@@ -77,6 +78,7 @@ from .instances import (
     validate_options,
     validate_resolution,
 )
+from .preview import capture_frame
 
 logger = get_logger("ModAVD 管理")
 
@@ -487,6 +489,20 @@ class _AvdCore(DeviceBase):
         if not isinstance(data, dict):
             raise RuntimeError("modavd 返回的实例数据不是对象")
         return data
+
+    async def preview_frame(self, idx: str) -> Image.Image:
+        """只在当前安装仍提供该实例时打开共享帧；竖屏实例还原为桌面朝向。"""
+        if updater.update_in_progress(self.root):
+            raise RuntimeError(_UPDATING_MESSAGE)
+        item = await self._instance_info(idx)
+        if item is None or not item.get("running"):
+            raise RuntimeError("ModAVD instance offline")
+        port = _ports_from_cli(item, idx).console
+        config = item.get("config")
+        portrait = isinstance(config, dict) and config.get("orientation") == "portrait"
+        return await asyncio.to_thread(
+            capture_frame, self.root, port, portrait=portrait
+        )
 
     async def adb_info(self, idx: str) -> AvdAdbInfo:
         """给脚本配 adb 用的数据（:class:`~.constants.AvdAdbInfo`）：问一次 ``modavd list``，取根目录的
