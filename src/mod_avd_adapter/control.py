@@ -9,19 +9,19 @@ import tempfile
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, BinaryIO
-from uuid import UUID, uuid5
+from uuid import UUID
 
-from auto_mas_core import LockTicket, config_manager
+from auto_mas_core import Config, LockTicket, config_manager
 from auto_mas_core.adapters.game import DeviceSubscribeError
 from auto_mas_core.devices import (
     DeviceInfo,
     DeviceRef,
-    DeviceStatus,
     EmulatorControl,
     EmulatorExpect,
     EmulatorRuntimePolicy,
     InstanceSettings,
 )
+from auto_mas_core.host.utils_common_proxy_env import proxy_environment
 from auto_mas_core.utils import file_lock, get_logger
 from PIL import Image
 
@@ -49,7 +49,6 @@ class Control(EmulatorControl[ModAvdGame, ModAvdDevice]):
         "delete_instance",
         "install_app",
         "settings",
-        "instance_options",
         "components",
         "update",
     )
@@ -83,48 +82,46 @@ class Control(EmulatorControl[ModAvdGame, ModAvdDevice]):
         if self._backend is None:
             self._backend = await self.build_backend(
                 EmulatorRuntimePolicy(
-                    silence_enabled=lambda: self.runtime.silent,
-                    block_ads_enabled=lambda: self.runtime.block_ad,
-                    resource_path=self.runtime.resource_path,
+                    silence_enabled=lambda: Config.setting.Function.IfSilence,
+                    block_ads_enabled=lambda: Config.setting.Function.IfBlockAd,
+                    resource_path=Config.resource_path,
                 )
             )
         return self._backend
 
     def device(self, uid: UUID) -> ModAvdDevice:
         device = self.config.devices[uid]
-        if device.info.tombstone:
-            raise KeyError("所选模拟器实例已删除")
         return device
 
     async def _refresh(self) -> None:
         backend = await self.backend()
+        if updater.update_in_progress(backend.root):
+            # 更新期间返回的是缓存快照，不能据此判断设备被删除或读取实时详情。
+            return
         devices = await backend.getInfo(None)
-        entry = self.config
-        existing = {
-            d.info.index: d for d in entry.devices.values() if not d.info.tombstone
-        }
-        next_slot = max((d.info.slot for d in entry.devices.values()), default=-1) + 1
-        for index, info in devices.items():
-            device = existing.get(str(index))
-            if device is None:
-                uid = uuid5(entry.uid, f"{index}:{next_slot}")
-                entry.devices.add(
-                    self.device_type,
-                    uid=uid,
-                    payload={"info": {"index": str(index), "slot": next_slot}},
-                )
-                await entry.devices.commit()
-                device = entry.devices[uid]
-                next_slot += 1
-            device.info.name = info.title
-            device.info.status = DeviceStatus(int(info.status))
-            device.info.adb_address = info.adb_address
-            await device.commit()
-        # 发现暂缺不删除条目，尤其不能丢掉残留备份与有效绑定。
-        for index, device in existing.items():
-            if index not in devices:
-                device.info.status = DeviceStatus.NOT_FOUND
+        async with config_manager.transaction():
+            collection = self.config.devices
+            for device in list(collection.values()):
+                if device.info.index not in devices:
+                    collection.remove(device.uid)
+            await collection.commit()
+            for index, info in devices.items():
+                device = collection.get(index)
+                if device is None:
+                    uid = collection.add(
+                        self.device_type, payload={"info": {"index": index}}
+                    )
+                    await collection.commit()
+                    device = collection[uid]
+                device.info.name = info.title
+                device.info.status = info.status
+                device.info.adb_address = info.adb_address
                 await device.commit()
+        for device in self.config.devices.values():
+            values = await backend.read_instance_details(device.info.index)
+            for field, value in values.items():
+                setattr(device.details, field, value)
+            await device.commit()
 
     async def refresh(self) -> None:
         async with self.operation_scope(self._operation):
@@ -284,9 +281,7 @@ class Control(EmulatorControl[ModAvdGame, ModAvdDevice]):
             index = str(await backend.create_instance(name, **(options or {})))
             await self._refresh()
             return next(
-                d.uid
-                for d in self.config.devices.values()
-                if d.info.index == index and not d.info.tombstone
+                d.uid for d in self.config.devices.values() if d.info.index == index
             )
 
     async def delete_instance(self, device_uid: UUID, *, ticket: LockTicket) -> None:
@@ -295,9 +290,8 @@ class Control(EmulatorControl[ModAvdGame, ModAvdDevice]):
             device = self.device(device_uid)
             backend = await self.backend()
             await backend.delete_instance(device.info.index)
-            device.info.tombstone = True
-            device.info.status = DeviceStatus.NOT_FOUND
-            await device.commit()
+            self.config.devices.remove(device_uid)
+            await self.config.devices.commit()
 
     async def install_app(
         self, device_uid: UUID, path: Path, *, ticket: LockTicket
@@ -372,7 +366,7 @@ class Control(EmulatorControl[ModAvdGame, ModAvdDevice]):
 
     async def sweep_backups(self) -> None:
         for device in list(self.config.devices.values()):
-            if device.session.backup and not device.info.tombstone:
+            if device.session.backup:
                 try:
                     await self._acquire_resource(device.uid)
                 except DeviceSubscribeError:
@@ -399,11 +393,24 @@ class Control(EmulatorControl[ModAvdGame, ModAvdDevice]):
             self._maintenance["progress"] = asdict(progress)
             self.runtime_changed()
 
+        def settings():
+            github = Config.setting.Update.Source == "GitHub"
+            settings = Config.setting.effective.Update.model_dump(
+                mode="json", context={"audience": "persist"}
+            )
+            return updater.UpdateSettings(
+                source="github" if github else "mirrorchyan",
+                automas_version=Config.VERSION,
+                cdk_dpapi=(
+                    ""
+                    if github
+                    else settings["MirrorChyanCDK"].removeprefix("DPAPI:").strip()
+                ),
+            )
+
         return updater.UpdateHost(
-            settings=lambda: updater.UpdateSettings(
-                **asdict(self.runtime.update_options)
-            ),
-            environment=lambda: self.runtime.process_environment,
+            settings=settings,
+            environment=lambda: proxy_environment(Config.proxy),
             managed_roots=lambda: [self.installation_root(None)],
             opening_instances=opening_instances,
             publish_progress=publish,
@@ -428,10 +435,6 @@ class Control(EmulatorControl[ModAvdGame, ModAvdDevice]):
             raise ValueError("未知 ModAVD 维护操作")
         self.runtime_changed()
         return self.maintenance_snapshot
-
-    async def instance_options(self, uid: UUID) -> dict[str, Any]:
-        backend = await self.backend()
-        return await backend.instance_options(self.device(uid).info.index)
 
     async def component_status(self):
         backend = await self.backend()
