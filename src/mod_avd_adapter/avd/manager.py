@@ -625,11 +625,12 @@ class _AvdCore(DeviceBase):
         for raw in data["instances"]:
             item = self._cli_data_instance(raw)
             key = str(item.get("index", ""))
-            if key:
-                info = self._device_info_from_cli(item)
-                if _instance_key(self.root, key) in _FROZEN:
-                    info.status = DeviceStatus.ERROR
-                result[key] = info
+            if not key.isdecimal() or key in result:
+                raise RuntimeError("modavd list 包含无效或重复实例编号")
+            info = self._device_info_from_cli(item)
+            if _instance_key(self.root, key) in _FROZEN:
+                info.status = DeviceStatus.ERROR
+            result[key] = info
         return result
 
     async def list_devices(self) -> dict[str, str]:
@@ -1043,8 +1044,8 @@ class _AvdCore(DeviceBase):
 
     # ---- 实例选项 ------------------------------------------------------
 
-    async def instance_options(self, idx: str) -> dict[str, Any]:
-        """``/avd/instance/options``：一次 ``modavd info`` 的设置、首次开机记下的渲染器和端口。"""
+    async def read_instance_details(self, idx: str) -> dict[str, Any]:
+        """读取设备配置的只读扩展信息：一次 ``modavd info`` 的设置、首次开机记下的渲染器和端口。"""
         idx = str(idx)
         if updater.update_in_progress(self.root):
             raise RuntimeError("ModAVD 正在更新，更新完再看")

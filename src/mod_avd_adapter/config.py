@@ -5,8 +5,10 @@ from typing import TYPE_CHECKING, Annotated, cast
 
 from auto_mas_core import (
     STANDARD_BLOCKED_DIRS,
-    ConfigCollection,
+    ConfigGroup,
+    DualKeyCollection,
     Trigger,
+    UiVisibility,
     collection,
     path_policy,
     ui,
@@ -20,7 +22,22 @@ if TYPE_CHECKING:
 
 
 class ModAvdDevice(ManagedEmulatorDevice):
-    pass
+    class Details(ConfigGroup):
+        memoryMb: int | None = Field(default=None, description="内存 MB")
+        cpu: int | None = Field(default=None, description="CPU 核数")
+        fps: int | None = Field(default=None, description="帧率")
+        dataPartitionGb: int | None = Field(default=None, description="数据分区 GB")
+        initialized: bool = Field(default=False, description="已初始化")
+        launcher: str = Field(default="", description="启动器")
+        renderer: str = Field(default="", description="渲染器")
+        softwareRenderer: bool = Field(default=False, description="软件渲染")
+        consolePort: int | None = Field(default=None, description="控制台端口")
+        adbPort: int | None = Field(default=None, description="ADB 端口")
+        grpcPort: int | None = Field(default=None, description="gRPC 端口")
+
+    details: Annotated[Details, ui(visibility=UiVisibility.DISABLE)] = Field(
+        default_factory=Details
+    )
 
 
 class ModAvdGame(ManagedEmulatorEntry):
@@ -74,4 +91,16 @@ class ModAvdGame(ManagedEmulatorEntry):
     async def on_update(self):
         await self._control.maintenance("update")
 
-    devices: ConfigCollection[ModAvdDevice] = collection(ModAvdDevice)  # type: ignore[assignment]  # pyright: ignore[reportIncompatibleVariableOverride]
+    devices: DualKeyCollection[ModAvdDevice] = collection(  # pyright: ignore[reportIncompatibleVariableOverride]
+        ModAvdDevice, collection_type=DualKeyCollection
+    )
+
+
+@ModAvdGame.connect(phase="runtime", group="info")
+async def rebuild_on_configuration_change(sender, event):
+    """驱动捕获的配置改变时重建，名称与设置策略变化沿用当前控制器。"""
+    if (
+        event.field in {"force_kill_on_close", "max_wait_time", "path"}
+        and event.value != event.old_value
+    ):
+        await sender._control.rebuild()
