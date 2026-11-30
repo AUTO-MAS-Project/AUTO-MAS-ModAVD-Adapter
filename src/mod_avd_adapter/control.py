@@ -12,7 +12,7 @@ from typing import Any, BinaryIO
 from uuid import UUID
 
 from auto_mas_core import Config, LockTicket, config_manager
-from auto_mas_core.adapters.game import DeviceSubscribeError
+from auto_mas_core.adapters.game import DeviceStatus, DeviceSubscribeError
 from auto_mas_core.devices import (
     DeviceInfo,
     DeviceRef,
