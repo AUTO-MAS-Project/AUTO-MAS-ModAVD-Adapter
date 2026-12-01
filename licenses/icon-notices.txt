@@ -1,0 +1,5 @@
+图标使用 ModAVDManager 上游发布的 icon-256.png 原文件。
+https://github.com/ModAVD/ModAVDManager/blob/50f9865d6c2b3d896a98e2c25de8837b296f8754/internal/ui/web/assets/icon-256.png
+
+图标权利归 ModAVD，适用上游单独列出的图标与美术素材条款。
+https://modavd.github.io/en/guide/license
