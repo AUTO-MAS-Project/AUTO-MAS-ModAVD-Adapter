@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import time
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, NoReturn
@@ -54,6 +55,7 @@ from PIL import Image
 from ..applaunch import (
     AppLaunchMixin,
     AppLaunchResult,
+    LaunchReason,
     ensure_app_running,
 )
 from ..settings import validate_changes as validate_setting_changes
@@ -401,6 +403,66 @@ def _resolution_of(config: object) -> int | None:
     return 1080 if size in ((1920, 1080), (1080, 1920)) else 720
 
 
+#: ``start --launch`` 成功时 ``data.app.state`` 的取值，和原因码同名。
+_LAUNCH_STATES: dict[str, LaunchReason] = {
+    "launched": "launched",
+    "resumed": "resumed",
+    "already-running": "already-running",
+}
+#: ``data.app.code`` → 原因码。没在表里的（``canceled`` 和以后新加的）按 ``launch-timeout``：应用没到前台。
+_LAUNCH_FAILURES: dict[str, LaunchReason] = {
+    "app_not_installed": "not-installed",
+    "timeout": "launch-timeout",
+    "app_launch_failed": "launch-timeout",
+}
+
+
+def launch_result_from_start(data: dict[str, Any], package: str) -> AppLaunchResult:
+    """把 ``modavd start --launch`` 结果里的 ``app`` 换成原因码（:data:`~..applaunch.LaunchReason`）。
+
+    - 到了前台：``state`` 是 ``launched``（冷启动）/ ``resumed``（从后台切回）/ ``already-running``
+      （本来就在前台）。ModAVD 0.44–0.49 还没有 ``state``，按 ``launched`` 算：调用方只在冷启动时多等
+      游戏加载，宁可多等。
+    - 没到前台：``app_not_installed`` → ``not-installed``；``timeout``、``app_launch_failed``（没有启动入口、
+      ``am start`` 报错）和别的 → ``launch-timeout``。``detail`` 是 modavd 的说明和建议。
+    """
+    app = data.get("app")
+    if not isinstance(app, dict):
+        logger.warning(
+            f"modavd start --launch 没有返回 app，按 {package} 没有到前台处理"
+        )
+        return AppLaunchResult(
+            False, "launch-timeout", "modavd start --launch 没有返回 app"
+        )
+    if app.get("ok") is True:
+        state = app.get("state")
+        reason: LaunchReason = (
+            _LAUNCH_STATES.get(state, "launched")
+            if isinstance(state, str)
+            else "launched"
+        )
+        seconds = app.get("seconds")
+        took = (
+            f"（{seconds:.1f} 秒）"
+            if isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
+            else ""
+        )
+        logger.info(
+            f"{app.get('component') or package} 已到前台{took}，"
+            f"modavd 报 {state if isinstance(state, str) and state else '（没有 state）'}，记为 {reason}"
+        )
+        return AppLaunchResult(True, reason)
+    code = str(app.get("code") or "")
+    message = str(app.get("message") or "")
+    advice = str(app.get("advice") or "")
+    detail = message + (f"（建议：{advice}）" if advice else "")
+    reason = _LAUNCH_FAILURES.get(code, "launch-timeout")
+    logger.warning(
+        f"modavd start 没能打开 {package}（{code or '没有错误码'}）: {detail or '没有说明'}"
+    )
+    return AppLaunchResult(False, reason, detail or code)
+
+
 class _AvdCore(DeviceBase):
     """只负责开关机与状态，不带应用拉起（由 :class:`AvdManager` 叠上）。"""
 
@@ -685,10 +747,20 @@ class _AvdCore(DeviceBase):
     # ---- 启动 -----------------------------------------------------------
 
     async def open(self, idx: str, package_name: str = "") -> DeviceInfo:
-        """开机（``modavd start``）。同一台实例上的 open 排队：前一次还没做完，后一次先等它，免得两次
-        同时开同一台。等太久（:data:`_OPENING_WAIT_EXTRA_SECONDS` 加最长启动等待）就记日志、顶替前一次
-        登记自己，照常往下走。"""
-        idx = str(idx)
+        """开机（``modavd start``），不拉应用。"""
+        info, _ = await self._open_queued(str(idx))
+        if info is None:  # 不要求实例已在运行时不会出现
+            raise RuntimeError(f"ModAVD 实例 {idx} 开机没有返回结果")
+        return info
+
+    async def _open_queued(
+        self, idx: str, launch: str = "", *, require_running: bool = False
+    ) -> tuple[DeviceInfo | None, AppLaunchResult | None]:
+        """``modavd start``，给了 ``launch`` 就带 ``--launch``，返回 ``(设备信息, 拉应用的结果)``。
+
+        同一台实例上的 open 排队：前一次还没做完，后一次先等它，免得两次同时开同一台。等太久
+        （:data:`_OPENING_WAIT_EXTRA_SECONDS` 加最长启动等待）就记日志、顶替前一次登记自己，照常往下走。
+        ``require_running``：实例没在运行就不开机，返回 ``(None, boot-timeout)``（只拉应用的调用用）。"""
         key = _instance_key(self.root, idx)
         max_wait = float(self.config.Info.MaxWaitTime)
         mine = await _claim_opening(
@@ -696,19 +768,37 @@ class _AvdCore(DeviceBase):
         )
         try:
             await _wait_closing(key, f"ModAVD 实例 {idx}")
-            return await self._open(idx, key, max_wait)
+            return await self._open(
+                idx, key, max_wait, launch, require_running=require_running
+            )
         finally:
             mine.set()
             if _OPENING.get(key) is mine:
                 del _OPENING[key]
 
-    async def _open(self, idx: str, key: str, max_wait: float) -> DeviceInfo:
-        _FROZEN.pop(key, None)
+    async def _before_launch_on_running(self, idx: str, package: str) -> None:
+        """实例已在运行、这次要带 ``--launch`` 时，开 start 之前的一步（:class:`AvdManager` 在这里结束其它游戏）。"""
+
+    async def _open(
+        self,
+        idx: str,
+        key: str,
+        max_wait: float,
+        launch: str = "",
+        *,
+        require_running: bool = False,
+    ) -> tuple[DeviceInfo | None, AppLaunchResult | None]:
         if updater.update_in_progress(self.root):
             raise RuntimeError("ModAVD 正在更新，更新完再开机")
         # 开机前问一次 info：新建中不开机；内存只用来对照推荐值记日志、拦截时查检查项；分辨率给 start
-        # 判断旧命令行会不会把 1080p 改回 720p。问不到不拦，交给 start 自己报
+        # 判断旧命令行会不会把 1080p 改回 720p；在不在运行决定带不带 --window、要不要先结束其它游戏。
+        # 问不到不拦，交给 start 自己报
         current = await self._instance_info(idx)
+        running = current is not None and current.get("running") is True
+        if require_running and not running:
+            logger.warning(f"ModAVD 实例 {idx} 没在运行，不开机，跳过启动 {launch}")
+            return None, AppLaunchResult(False, "boot-timeout", "实例没在运行")
+        _FROZEN.pop(key, None)
         if (
             current is not None
             and map_status(current.get("status"), current.get("busy"))
@@ -720,24 +810,33 @@ class _AvdCore(DeviceBase):
         config = current.get("config") if current is not None else None
         memory_mb = _int_field(config, "memory_mb")
         resolution = _resolution_of(config)
-        recommended = RECOMMENDED_MEMORY_MB.get(self._open_package or "")
+        package = launch or self._open_package
+        recommended = RECOMMENDED_MEMORY_MB.get(package or "")
         if recommended and memory_mb is not None and memory_mb < recommended:
             logger.warning(
-                f"ModAVD 实例 {idx} 内存 {memory_mb} MB，低于 {self._open_package} 的推荐值 "
+                f"ModAVD 实例 {idx} 内存 {memory_mb} MB，低于 {package} 的推荐值 "
                 f"{recommended} MB，可在实例设置里调大"
             )
+        if launch and running:
+            # 刚开机的实例里没有别的游戏在跑；已经开着的，先只留要跑的这个
+            await self._before_launch_on_running(idx, launch)
+        # 运行中不切换有没有窗口：已在运行就不带 --window，按它现在的方式接管（带了而方式不同，modavd 报 busy）
+        window = self._open_window and not running
         async with _cli_start_lock(key):
             try:
                 data = await self._cli.start(
                     idx,
-                    window=self._open_window,
+                    window=window,
                     timeout=max_wait,
                     resolution=resolution,
+                    launch=launch or None,
+                    adopt=running,
                 )
             except modavd_cli.CLIError as error:
                 await self._raise_cli_precheck(error, memory_mb)
         if not isinstance(data, dict):
             raise RuntimeError("modavd start 返回的数据不是对象")
+        app_result = launch_result_from_start(data, launch) if launch else None
         warnings = data.get("warnings")
         if isinstance(warnings, list):
             for warning in warnings:
@@ -752,12 +851,14 @@ class _AvdCore(DeviceBase):
             for warning in warnings
         ):
             logger.warning(f"实例 {idx} 开机脚本步骤失败，重新调用 modavd start 补做")
+            # 应用上一次已经打开过（结果见 app_result），补做这次不再带 --launch
             async with _cli_start_lock(key):
                 data = await self._cli.start(
                     idx,
-                    window=self._open_window,
+                    window=window,
                     timeout=max_wait,
                     resolution=resolution,
+                    adopt=running,
                 )
             if not isinstance(data, dict):
                 raise RuntimeError("modavd start 重试返回的数据不是对象")
@@ -768,11 +869,14 @@ class _AvdCore(DeviceBase):
             with suppress(psutil.Error):
                 self._log_window_mode(idx, psutil.Process(info.process_id))
             _start_watchdog(self.root, idx, info.process_id, cli=self._cli)
-        logger.info(
-            f"ModAVD 实例 {idx} 已由 modavd start 启动"
-            f"（{'带窗口' if self._open_window else '静默'}）"
-        )
-        return info
+        if running:
+            logger.info(f"ModAVD 实例 {idx} 本来就开着，已由 modavd start 接管")
+        else:
+            logger.info(
+                f"ModAVD 实例 {idx} 已由 modavd start 启动"
+                f"（{'带窗口' if self._open_window else '静默'}）"
+            )
+        return info, app_result
 
     #: 这次 open 要跑的游戏包名（:class:`AvdManager` 在开机前设），只用来对照推荐内存记日志。
     _open_package: str = ""
@@ -1182,7 +1286,10 @@ class AvdManager(AppLaunchMixin, _AvdCore):
 
     """一条 ModAVD 安装的管理器。
 
-    ``AppLaunchMixin.open`` 先开机再拉应用；这里把拉应用改走 ``modavd adb``、先结束其它第三方游戏。
+    带包名的 open 和只拉应用的 :meth:`launch_app` 都交给 ``modavd start <i> --launch <包名>``：它在开机和开机后
+    设置都做完以后打开应用、等它到前台再报结果，实例已经开着时也照样打开（见 ``applaunch.py`` 开头说的
+    雷电 / MuMu 那两个问题，modavd 都没有）。实例已经开着时先结束其它第三方游戏。命令行没有 ``--launch``
+    （ModAVD 0.44.0 以前）时走老路：``AppLaunchMixin.open`` 先开机，再经 ``modavd adb`` 自己拉。
     """
 
     store_package = None
@@ -1221,9 +1328,25 @@ class AvdManager(AppLaunchMixin, _AvdCore):
         - 任务拉起（``manual`` 不传）：跟「静默模式」走，``Function.IfSilence`` 开着无头，关着带窗口。
         """
         self._open_window = manual or not _silence_enabled(self.runtime_policy)
-        # AppLaunchMixin 有意不把包名传给开机那一步；开机时要对照推荐内存记日志，所以在这里记下
+        # 开机时要对照推荐内存记日志，所以在这里记下
         self._open_package = package_name or ""
+        if package_name and await self._start_launch_supported():
+            info, result = await self._open_queued(str(idx), package_name)
+            if info is None or result is None:  # 不要求实例已在运行时不会出现
+                raise RuntimeError(f"ModAVD 实例 {idx} 开机没有返回结果")
+            # 复制一份再填：和 AppLaunchMixin.open 一样，app_launch 的语义不变
+            return replace(info, app_launch=result.reason)
+        # 不带包名，或老命令行：AppLaunchMixin 先开机（不带包名），再由 launch_app 走老路拉应用
         return await super().open(idx, package_name)
+
+    async def _start_launch_supported(self) -> bool:
+        """命令行的 ``start`` 收不收 ``--launch``。MAS 正在换上新版时不起 modavd 去问，直接报错。"""
+        if updater.update_in_progress(self.root):
+            raise RuntimeError(_UPDATING_MESSAGE)
+        return await self._cli.start_supports_launch()
+
+    async def _before_launch_on_running(self, idx: str, package: str) -> None:
+        await self.stop_background_games(idx, keep=package)
 
     async def launch_app(
         self,
@@ -1233,6 +1356,32 @@ class AvdManager(AppLaunchMixin, _AvdCore):
         *,
         launch_timeout: float | None = None,
     ) -> AppLaunchResult:
+        """在已经开着的实例上把应用拉到前台：先结束其它第三方游戏，再 ``modavd start <i> --launch <包名>``。
+
+        实例没在运行时不开机，返回 ``boot-timeout``。``modavd start`` 接管已在运行的实例时会重做每次开机
+        都做的设置（几秒），等前台的上限是 modavd 定的 30 秒，``launch_timeout`` 在这条路上不用。
+        命令行没有 ``--launch`` 时走老路（:meth:`_launch_app_legacy`）。"""
+        if not await self._start_launch_supported():
+            return await self._launch_app_legacy(
+                idx, package_name, info, launch_timeout=launch_timeout
+            )
+        _, result = await self._open_queued(
+            str(idx), package_name, require_running=True
+        )
+        if result is None:  # 带了包名时不会出现
+            return AppLaunchResult(False, "launch-timeout", "modavd start 没有返回结果")
+        return result
+
+    async def _launch_app_legacy(
+        self,
+        idx: str,
+        package_name: str,
+        info: DeviceInfo | None = None,
+        *,
+        launch_timeout: float | None = None,
+    ) -> AppLaunchResult:
+        """命令行没有 ``start --launch``（ModAVD 0.44.0 以前）时的老路：结束其它第三方游戏 → 等
+        ``/sdcard/Android/data`` → 经 ``modavd adb`` 发 monkey 和 am start、轮询前台。"""
         guest_adb = AvdHostAdb(self._cli, str(idx))
         await self.stop_background_games(idx, keep=package_name)
         deadline = time.monotonic() + 30.0
