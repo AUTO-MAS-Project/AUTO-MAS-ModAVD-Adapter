@@ -72,6 +72,9 @@ START_STAGGER_SECONDS = 2.0
 _STOP_AFTER_START_ERRORS = frozenset(
     {"timeout", "launch_failed", "canceled", "internal"}
 )
+#: ``start --launch`` 在开机、开机后设置都做完以后再打开应用：查装没装、找启动入口、``am start`` 各最多
+#: 20–30 秒，等前台最多 30 秒。进程时限在开机的预算上再加这么多秒。
+START_LAUNCH_MARGIN_SECONDS = 120
 
 #: 取消 / 超时收尾时每隔这么多秒看一次装桥是否结束、CLI 是否退出。
 _CANCEL_POLL_SECONDS = 2.0
@@ -417,6 +420,10 @@ def _forward_progress(
 _VERSION_CACHE: dict[str, tuple[int, int, str | None]] = {}
 #: ``help update`` 里有没有 ``--source``（新命令行才有 ``--source`` / ``--cdk-dpapi``），按 exe 缓存。
 _UPDATE_OPTIONS_CACHE: dict[str, tuple[int, int, bool]] = {}
+#: ``help start`` 里有没有 ``--launch``（ModAVD 0.44.0 起才有），按 exe 缓存。
+_START_LAUNCH_CACHE: dict[str, tuple[int, int, bool]] = {}
+#: ``help`` 的命令列表里有没有 ``launch``（ModAVDManager#345 起才有），按 exe 缓存。
+_LAUNCH_COMMAND_CACHE: dict[str, tuple[int, int, bool]] = {}
 
 
 def _exe_cache_key(exe: Path) -> tuple[str, int, int]:
@@ -824,8 +831,18 @@ class ModAvdCli:
         window: bool = False,
         timeout: int | float | None = None,
         resolution: int | None = None,
+        launch: str | None = None,
+        adopt: bool = False,
     ) -> Any:
-        """``resolution`` 是调用方从 ``info`` 拿到的这台实例的分辨率档位（不知道就不传）。"""
+        """``resolution`` 是调用方从 ``info`` 拿到的这台实例的分辨率档位（不知道就不传）。
+
+        ``adopt``：调用方开 start 之前看到实例已经在运行（这次是接管，不是开机）。这时 start 出错、超时或
+        被取消都不补 stop：那台不是这次开起来的，可能正有人在用。
+
+        ``launch`` 是开好以后要打开的应用包名（``--launch``，先用 :meth:`start_supports_launch` 看命令行
+        有没有）。打不开应用不算开机失败：信封照样是成功，结果的 ``app`` 说明原因，退出码是那个错误的
+        （app_not_installed 3、timeout 6、app_launch_failed 7）。所以带 ``launch`` 时成功信封配非 0 退出码
+        照常返回 ``data``，不当成开机失败、不补 stop。"""
         if resolution == 1080:
             # 没有 --resolution 的命令行（ModAVDManager 0.4.0 以前）开机时会把 1080p 改回 720p：先拒绝
             await self._resolution_args(1080)
@@ -835,6 +852,9 @@ class ModAvdCli:
             args.append("--window")
         args.extend(("--timeout", str(boot_timeout)))
         process_timeout = start_process_timeout(boot_timeout)
+        if launch:
+            args.extend(("--launch", launch))
+            process_timeout += START_LAUNCH_MARGIN_SECONDS
 
         async def stop_started_cli(process: asyncio.subprocess.Process) -> None:
             logger.warning(
@@ -855,17 +875,88 @@ class ModAvdCli:
                     "start",
                     *args,
                     timeout=process_timeout,
-                    timeout_handler=stop_started_cli,
+                    allow_nonzero_ok=bool(launch),
+                    timeout_handler=None if adopt else stop_started_cli,
                 ),
                 context=detached_process_context(),
             )
         except CLIError as error:
-            if error.code in _STOP_AFTER_START_ERRORS:
+            if error.code in _STOP_AFTER_START_ERRORS and not adopt:
                 await self._stop_if_running(index, "start")
             raise
         except asyncio.CancelledError:
-            await self._stop_if_running(index, "start")
+            if not adopt:
+                await self._stop_if_running(index, "start")
             raise
+
+    async def start_supports_launch(self) -> bool:
+        """这个命令行的 ``start`` 收不收 ``--launch``（看 ``help start`` 的 ``options``，按 exe 缓存）。
+        ModAVD 0.44.0 以前没有。查不出时按没有处理、不缓存，下次再问。"""
+        try:
+            key, size, mtime_ns = _exe_cache_key(self.exe)
+        except OSError:
+            key, size, mtime_ns = "", -1, -1
+        cached = _START_LAUNCH_CACHE.get(key) if key else None
+        if cached is not None and cached[:2] == (size, mtime_ns):
+            return cached[2]
+        try:
+            help_data = await self._call("help", "start", include_root=False)
+        except CLIError as error:
+            logger.warning(
+                f"modavd help start 失败，这次按不支持 --launch 处理: {error.message}"
+            )
+            return False
+        commands = help_data.get("commands", []) if isinstance(help_data, dict) else []
+        supported = any(
+            str(option.get("flag", "")).split(" ", 1)[0] == "--launch"
+            for command in commands
+            if isinstance(command, dict) and command.get("name") in (None, "start")
+            for option in command.get("options", []) or []
+            if isinstance(option, dict)
+        )
+        if key:
+            _START_LAUNCH_CACHE[key] = (size, mtime_ns, supported)
+        return supported
+
+    async def launch_command_supported(self) -> bool:
+        """这个命令行有没有 ``launch`` 命令（看 ``help`` 的命令列表，按 exe 缓存）。ModAVDManager#345 以前
+        没有。查不出时按没有处理、不缓存，下次再问。"""
+        try:
+            key, size, mtime_ns = _exe_cache_key(self.exe)
+        except OSError:
+            key, size, mtime_ns = "", -1, -1
+        cached = _LAUNCH_COMMAND_CACHE.get(key) if key else None
+        if cached is not None and cached[:2] == (size, mtime_ns):
+            return cached[2]
+        try:
+            help_data = await self._call("help", include_root=False)
+        except CLIError as error:
+            logger.warning(
+                f"modavd help 失败，这次按没有 launch 命令处理: {error.message}"
+            )
+            return False
+        commands = help_data.get("commands", []) if isinstance(help_data, dict) else []
+        supported = any(
+            isinstance(command, dict) and command.get("name") == "launch"
+            for command in commands
+        )
+        if key:
+            _LAUNCH_COMMAND_CACHE[key] = (size, mtime_ns, supported)
+        return supported
+
+    async def launch(self, index: str | int, target: str) -> Any:
+        """``modavd launch <i> <包名[/Activity]>``：在已经开着的实例里打开应用、等它到前台，**绝不开机**。
+
+        实例没在运行是错误信封 ``unsupported``，正在开机 / 关机可能是 ``busy``。打不开应用时信封照样成功，
+        ``data.app`` 说明原因，退出码是那个错误的（3 / 6 / 7，同 ``start --launch``），所以成功信封配非 0
+        退出码照常返回 ``data``。不开机，出什么错都不补 stop。"""
+        return await self._call(
+            "launch",
+            str(index),
+            target,
+            timeout=START_LAUNCH_MARGIN_SECONDS + COMMAND_TIMEOUT_SECONDS,
+            allow_nonzero_ok=True,
+        )
 
     async def stop(self, index: str | int, *, force: bool = False) -> Any:
         args = [str(index)]
