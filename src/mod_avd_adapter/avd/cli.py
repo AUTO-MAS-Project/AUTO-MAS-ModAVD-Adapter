@@ -422,6 +422,8 @@ _VERSION_CACHE: dict[str, tuple[int, int, str | None]] = {}
 _UPDATE_OPTIONS_CACHE: dict[str, tuple[int, int, bool]] = {}
 #: ``help start`` 里有没有 ``--launch``（ModAVD 0.44.0 起才有），按 exe 缓存。
 _START_LAUNCH_CACHE: dict[str, tuple[int, int, bool]] = {}
+#: ``help`` 的命令列表里有没有 ``launch``（ModAVDManager#345 起才有），按 exe 缓存。
+_LAUNCH_COMMAND_CACHE: dict[str, tuple[int, int, bool]] = {}
 
 
 def _exe_cache_key(exe: Path) -> tuple[str, int, int]:
@@ -915,6 +917,46 @@ class ModAvdCli:
         if key:
             _START_LAUNCH_CACHE[key] = (size, mtime_ns, supported)
         return supported
+
+    async def launch_command_supported(self) -> bool:
+        """这个命令行有没有 ``launch`` 命令（看 ``help`` 的命令列表，按 exe 缓存）。ModAVDManager#345 以前
+        没有。查不出时按没有处理、不缓存，下次再问。"""
+        try:
+            key, size, mtime_ns = _exe_cache_key(self.exe)
+        except OSError:
+            key, size, mtime_ns = "", -1, -1
+        cached = _LAUNCH_COMMAND_CACHE.get(key) if key else None
+        if cached is not None and cached[:2] == (size, mtime_ns):
+            return cached[2]
+        try:
+            help_data = await self._call("help", include_root=False)
+        except CLIError as error:
+            logger.warning(
+                f"modavd help 失败，这次按没有 launch 命令处理: {error.message}"
+            )
+            return False
+        commands = help_data.get("commands", []) if isinstance(help_data, dict) else []
+        supported = any(
+            isinstance(command, dict) and command.get("name") == "launch"
+            for command in commands
+        )
+        if key:
+            _LAUNCH_COMMAND_CACHE[key] = (size, mtime_ns, supported)
+        return supported
+
+    async def launch(self, index: str | int, target: str) -> Any:
+        """``modavd launch <i> <包名[/Activity]>``：在已经开着的实例里打开应用、等它到前台，**绝不开机**。
+
+        实例没在运行是错误信封 ``unsupported``，正在开机 / 关机可能是 ``busy``。打不开应用时信封照样成功，
+        ``data.app`` 说明原因，退出码是那个错误的（3 / 6 / 7，同 ``start --launch``），所以成功信封配非 0
+        退出码照常返回 ``data``。不开机，出什么错都不补 stop。"""
+        return await self._call(
+            "launch",
+            str(index),
+            target,
+            timeout=START_LAUNCH_MARGIN_SECONDS + COMMAND_TIMEOUT_SECONDS,
+            allow_nonzero_ok=True,
+        )
 
     async def stop(self, index: str | int, *, force: bool = False) -> Any:
         args = [str(index)]

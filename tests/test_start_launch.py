@@ -51,37 +51,67 @@ class FakeModAvd:
         *,
         running: bool,
         supports_launch: bool = True,
+        launch_command: bool = False,
         app: dict | None = None,
         start_error: dict | None = None,
+        launch_error: dict | None = None,
+        closed_after_cleanup: bool = False,
     ) -> None:
         self.running = running
         self.supports_launch = supports_launch
+        #: 有没有 ``modavd launch`` 命令（ModAVDManager#345 起）
+        self.launch_command = launch_command
         self.app = app if app is not None else {"ok": True, "seconds": 1.5}
         self.start_error = start_error
+        self.launch_error = launch_error
+        #: 竞态：后台清理（force-stop）之后用户把实例关了
+        self.closed_after_cleanup = closed_after_cleanup
         self.calls: list[list[str]] = []
 
     @staticmethod
     def _ok(data: object, code: int = 0) -> ProcessOutput:
         return ProcessOutput(code, json.dumps({"ok": True, "data": data}), "")
 
-    def _help(self, command: str) -> ProcessOutput:
-        options = [{"flag": "--timeout 秒", "help": ""}]
-        if command == "start" and self.supports_launch:
-            options.append({"flag": "--launch 包名[/Activity]", "help": ""})
-        return self._ok(
-            {
-                "usage": "modavd",
-                "commands": [
-                    {
-                        "name": command,
-                        "usage": "",
-                        "summary": "",
-                        "details": "",
-                        "options": options,
-                    }
-                ],
-            }
-        )
+    @staticmethod
+    def _error(error: dict, code: int) -> ProcessOutput:
+        return ProcessOutput(code, json.dumps({"ok": False, "error": error}), "")
+
+    @staticmethod
+    def _entry(name: str, options: list[dict]) -> dict:
+        return {
+            "name": name,
+            "usage": "",
+            "summary": "",
+            "details": "",
+            "options": options,
+        }
+
+    def _help(self, rest: list[str]) -> ProcessOutput:
+        start_options = [{"flag": "--timeout 秒", "help": ""}]
+        if self.supports_launch:
+            start_options.append({"flag": "--launch 包名[/Activity]", "help": ""})
+        entries = [self._entry("start", start_options), self._entry("stop", [])]
+        if self.launch_command:
+            entries.append(self._entry("launch", []))
+        if rest:
+            entries = [entry for entry in entries if entry["name"] == rest[0]]
+            if not entries:
+                return self._error(
+                    {"code": "usage", "message": f"没有 {rest[0]} 命令"}, 2
+                )
+        return self._ok({"usage": "modavd", "commands": entries})
+
+    def _launch(self, rest: list[str]) -> ProcessOutput:
+        index, package = int(rest[0]), rest[1]
+        if self.launch_error is not None:
+            return self._error(self.launch_error, 5)
+        if not self.running:
+            return self._error(
+                {"code": "unsupported", "message": f"ModAVD 实例 {index} 没有在运行"}, 4
+            )
+        app = {"package": package, **self.app}
+        exit_code = 0 if app.get("ok") is True else _EXIT[app["code"]]
+        return self._ok({"instance": index, "app": app}, exit_code)
 
     def _start(self, rest: list[str]) -> ProcessOutput:
         if self.start_error is not None:
@@ -117,6 +147,8 @@ class FakeModAvd:
             output = f"package:{PKG}\npackage:{OTHER}\npackage:com.example.ime"
         elif command == "settings get secure default_input_method":
             output = "com.example.ime/.Ime"
+        elif command.startswith("am force-stop") and self.closed_after_cleanup:
+            self.running = False
         return self._ok({"exit_code": 0, "output": output})
 
     async def runner(self, args, timeout, timeout_handler=None, breakaway=False, **_):
@@ -124,7 +156,9 @@ class FakeModAvd:
         self.calls.append(command)
         name, rest = command[0], command[1:]
         if name == "help":
-            return self._help(rest[0])
+            return self._help(rest)
+        if name == "launch":
+            return self._launch(rest)
         if name in ("info", "status"):
             return self._ok(_instance(int(rest[0]), running=self.running))
         if name == "start":
@@ -264,27 +298,6 @@ async def test_app_failure_is_not_a_boot_failure(tmp_path, code, reason, running
 
 
 @pytest.mark.asyncio
-async def test_app_failure_detail_and_launch_app(tmp_path):
-    fake = FakeModAvd(
-        running=True,
-        app={
-            "ok": False,
-            "code": "app_launch_failed",
-            "message": "没有桌面启动入口",
-            "advice": "指定 Activity",
-        },
-    )
-    manager = _manager(tmp_path, fake)
-
-    result = await manager.launch_app("0", PKG)
-
-    assert result == AppLaunchResult(
-        False, "launch-timeout", "没有桌面启动入口（建议：指定 Activity）"
-    )
-    assert "stop" not in fake.names()
-
-
-@pytest.mark.asyncio
 async def test_boot_failure_still_raises_and_stops(tmp_path):
     """开机本身失败（错误信封）照旧：抛错，按原来的规矩补 stop。"""
     fake = FakeModAvd(
@@ -313,31 +326,142 @@ async def test_adopt_failure_does_not_stop_running_instance(tmp_path):
 # ---- 只拉应用（control.launch_app） ------------------------------------------------
 
 
+#: ``launch_app`` 任何情况下都不能起这些命令（会开机或关机）
+_NEVER_IN_LAUNCH_APP = {"start", "stop", "status"}
+
+
+@pytest.mark.parametrize(
+    ("app", "expected"),
+    [
+        ({"ok": True, "state": "launched"}, AppLaunchResult(True, "launched")),
+        ({"ok": True, "state": "resumed"}, AppLaunchResult(True, "resumed")),
+        (
+            {"ok": True, "state": "already-running"},
+            AppLaunchResult(True, "already-running"),
+        ),
+        ({"ok": True}, AppLaunchResult(True, "launched")),
+        (
+            {"ok": False, "code": "app_not_installed", "message": "没装"},
+            AppLaunchResult(False, "not-installed", "没装"),
+        ),
+        (
+            {"ok": False, "code": "timeout", "message": "没到前台"},
+            AppLaunchResult(False, "launch-timeout", "没到前台"),
+        ),
+        (
+            {
+                "ok": False,
+                "code": "app_launch_failed",
+                "message": "没有桌面启动入口",
+                "advice": "指定 Activity",
+            },
+            AppLaunchResult(
+                False, "launch-timeout", "没有桌面启动入口（建议：指定 Activity）"
+            ),
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_launch_app_on_running_instance(tmp_path):
-    fake = FakeModAvd(running=True, app={"ok": True, "state": "already-running"})
+async def test_launch_app_uses_launch_command(tmp_path, app, expected):
+    fake = FakeModAvd(running=True, launch_command=True, app=app)
     manager = _manager(tmp_path, fake)
 
     result = await manager.launch_app("0", PKG)
 
-    assert result == AppLaunchResult(True, "already-running")
+    assert result == expected
     names = fake.names()
-    assert names.index("shell") < names.index("start")
-    (start,) = fake.starts()
-    assert start[start.index("--launch") + 1] == PKG
-    assert "--window" not in start
+    assert not _NEVER_IN_LAUNCH_APP & set(names)
+    # 先查在不在跑，再结束其它游戏，最后 modavd launch <i> <包名>
+    assert names.index("info") < names.index("shell") < names.index("launch")
+    assert fake.calls[-1] == ["launch", "0", PKG]
 
 
 @pytest.mark.asyncio
-async def test_launch_app_does_not_boot_offline_instance(tmp_path):
-    fake = FakeModAvd(running=False)
+async def test_launch_app_offline_does_nothing(tmp_path):
+    fake = FakeModAvd(running=False, launch_command=True)
     manager = _manager(tmp_path, fake)
 
     result = await manager.launch_app("0", PKG)
 
-    assert not result.ok
-    assert result.reason == "boot-timeout"
-    assert fake.starts() == []
+    assert result == AppLaunchResult(False, "boot-timeout", "实例没在运行")
+    # 没在运行：不做后台清理、不发 launch、不开机
+    assert not {"shell", "launch"} & set(fake.names())
+    assert not _NEVER_IN_LAUNCH_APP & set(fake.names())
+
+
+@pytest.mark.asyncio
+async def test_launch_app_instance_closed_meanwhile(tmp_path):
+    """竞态：info 说在跑，后台清理之后用户关了实例，launch 报 unsupported → boot-timeout，绝不开机。"""
+    fake = FakeModAvd(running=True, launch_command=True, closed_after_cleanup=True)
+    manager = _manager(tmp_path, fake)
+
+    result = await manager.launch_app("0", PKG)
+
+    assert result == AppLaunchResult(False, "boot-timeout", "ModAVD 实例 0 没有在运行")
+    assert "launch" in fake.names()
+    assert not _NEVER_IN_LAUNCH_APP & set(fake.names())
+    assert not fake.running
+
+
+@pytest.mark.asyncio
+async def test_launch_app_busy_is_launch_timeout(tmp_path):
+    fake = FakeModAvd(
+        running=True,
+        launch_command=True,
+        launch_error={"code": "busy", "message": "正在关机", "advice": "等它关完"},
+    )
+    manager = _manager(tmp_path, fake)
+
+    result = await manager.launch_app("0", PKG)
+
+    assert result == AppLaunchResult(
+        False, "launch-timeout", "正在关机（建议：等它关完）"
+    )
+    assert not _NEVER_IN_LAUNCH_APP & set(fake.names())
+
+
+@pytest.mark.parametrize("supports_start_launch", [True, False])
+@pytest.mark.asyncio
+async def test_launch_app_without_launch_command_uses_adb(
+    tmp_path, monkeypatch, supports_start_launch
+):
+    """命令行没有 launch 命令：走 modavd adb 老路，即使 start 有 --launch 也不用它。"""
+    fake = FakeModAvd(
+        running=True, supports_launch=supports_start_launch, launch_command=False
+    )
+    manager = _manager(tmp_path, fake)
+    legacy: list[str] = []
+
+    async def fake_ensure(run_adb, package_name, **kwargs):
+        legacy.append(package_name)
+        return AppLaunchResult(True, "resumed")
+
+    monkeypatch.setattr(manager_module, "ensure_app_running", fake_ensure)
+
+    result = await manager.launch_app("0", PKG)
+
+    assert result == AppLaunchResult(True, "resumed")
+    assert legacy == [PKG]
+    assert "launch" not in fake.names()
+    assert not _NEVER_IN_LAUNCH_APP & set(fake.names())
+
+
+@pytest.mark.asyncio
+async def test_help_launch_command_probe(tmp_path):
+    fake = FakeModAvd(running=False, launch_command=True)
+    cli = ModAvdCli(tmp_path, runner=fake.runner)
+    assert await cli.launch_command_supported()
+    fake.launch_command = False
+    # exe 不在磁盘上，不缓存，再问一次
+    assert not await cli.launch_command_supported()
+    assert fake.calls[-1] == ["help"]
+
+    async def broken(args, timeout, timeout_handler=None, breakaway=False, **_):
+        return ProcessOutput(
+            2, json.dumps({"ok": False, "error": {"code": "usage", "message": "?"}}), ""
+        )
+
+    assert not await ModAvdCli(tmp_path, runner=broken).launch_command_supported()
 
 
 # ---- 旧命令行（没有 --launch） -----------------------------------------------------
