@@ -12,6 +12,7 @@ from auto_mas_core import (
     collection,
     path_policy,
     ui,
+    ui_visibility,
 )
 from auto_mas_core.adapters.game import trigger_field
 from auto_mas_core.devices import ManagedEmulatorDevice, ManagedEmulatorEntry
@@ -22,6 +23,18 @@ if TYPE_CHECKING:
 
 
 class ModAvdDevice(ManagedEmulatorDevice):
+    @ui_visibility("action.minimize")
+    def _vis_minimize(self) -> UiVisibility:
+        return UiVisibility.HIDE
+
+    @ui_visibility("action.maximize")
+    def _vis_maximize(self) -> UiVisibility:
+        return UiVisibility.HIDE
+
+    @ui_visibility("action.open_store")
+    def _vis_open_store(self) -> UiVisibility:
+        return UiVisibility.HIDE
+
     class Details(ConfigGroup):
         memoryMb: int | None = Field(default=None, description="内存 MB")
         cpu: int | None = Field(default=None, description="CPU 核数")
@@ -103,4 +116,9 @@ async def rebuild_on_configuration_change(sender, event):
         event.field in {"force_kill_on_close", "max_wait_time", "path"}
         and event.value != event.old_value
     ):
-        await sender._control.rebuild()
+        from auto_mas_core.host.core import GameManager
+
+        await GameManager.rebuild_control(sender)
+
+
+GAME_TYPE_KEY = "avd"

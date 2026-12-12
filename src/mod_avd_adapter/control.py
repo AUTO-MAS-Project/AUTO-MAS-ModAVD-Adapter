@@ -16,10 +16,10 @@ from auto_mas_core.adapters.game import DeviceStatus, DeviceSubscribeError
 from auto_mas_core.devices import (
     DeviceInfo,
     DeviceRef,
-    EmulatorControl,
     EmulatorExpect,
     EmulatorRuntimePolicy,
     InstanceSettings,
+    ManagedEmulatorControl,
 )
 from auto_mas_core.host.utils_common_proxy_env import proxy_environment
 from auto_mas_core.utils import file_lock, get_logger
@@ -30,31 +30,13 @@ from .avd.components import manager_key_exe
 from .avd.constants import AvdAdbInfo
 from .avd.maafw_extras import avd_extras_supported, build_maafw_avd_config
 from .avd.manager import AvdHostAdb, AvdManager, build_manager, opening_instances
-from .config import ModAvdDevice, ModAvdGame
+from .config import GAME_TYPE_KEY, ModAvdDevice, ModAvdGame
 
 logger = get_logger("ModAvd 模拟器适配")
 
 
-class Control(EmulatorControl[ModAvdGame, ModAvdDevice]):
-    kind = "avd"
-
+class Control(ManagedEmulatorControl[ModAvdGame, ModAvdDevice]):
     device_type = ModAvdDevice
-
-    capabilities = (
-        "open",
-        "close",
-        "show",
-        "hide",
-        "create_instance",
-        "delete_instance",
-        "install_app",
-        "settings",
-        "components",
-        "update",
-    )
-
-    def recovery_pending(self, uid: UUID) -> bool:
-        return bool(self.config.devices[uid].session.backup)
 
     def __init__(self, config: ModAvdGame | None = None) -> None:
         super().__init__(config=config)
@@ -140,9 +122,7 @@ class Control(EmulatorControl[ModAvdGame, ModAvdDevice]):
         path = self.config.info.path
         if path is None:
             raise ValueError("尚未配置模拟器管理程序")
-        identity = (
-            f"{self.kind}:{os.path.normcase(str(path.resolve()))}:{device.info.index}"
-        )
+        identity = f"{GAME_TYPE_KEY}:{os.path.normcase(str(path.resolve()))}:{device.info.index}"
         key = hashlib.sha256(identity.encode()).hexdigest()
         directory = Path(tempfile.gettempdir()) / "AUTO-MAS" / "device-locks"
         directory.mkdir(parents=True, exist_ok=True)
@@ -326,7 +306,7 @@ class Control(EmulatorControl[ModAvdGame, ModAvdDevice]):
 
     def resolve_device(self, uid: UUID) -> DeviceRef:
         return DeviceRef(
-            self.kind, str(self.config.info.path), self.device(uid).info.index
+            GAME_TYPE_KEY, str(self.config.info.path), self.device(uid).info.index
         )
 
     def get_adb_path(self) -> Path | None:
@@ -359,16 +339,10 @@ class Control(EmulatorControl[ModAvdGame, ModAvdDevice]):
         async with self.operation_scope(self._operation):
             return await self._write_settings(uid, changes, expected)
 
-    async def save_settings(
-        self,
-        uid: UUID,
-        changes: dict[str, int],
-        expected: dict[str, int | None] | None,
-        *,
-        ticket: LockTicket,
-    ) -> InstanceSettings:
-        await self.write_settings(uid, changes, expected, ticket=ticket)
-        return await self.read_settings(uid)
+    async def apply_stable_mode(self, uid: UUID, *, ticket: LockTicket) -> list[str]:
+        """ModAVD 未定义稳定设置；保留受控入口，不修改任何设置。"""
+        self.check_subscription(uid, ticket)
+        return []
 
     async def sweep_backups(self) -> None:
         for device in list(self.config.devices.values()):
@@ -382,11 +356,11 @@ class Control(EmulatorControl[ModAvdGame, ModAvdDevice]):
                 except Exception as error:
                     logger.warning(f"启动恢复失败，留待下次尝试：{error}")
 
-    async def startup(self):
+    async def restore_resources(self):
         await updater.startup(host=self._update_host())
         await self.sweep_backups()
 
-    async def teardown(self):
+    async def close_resources(self):
         if self._backend is not None:
             await self._backend.stop_observers()
 
@@ -397,7 +371,7 @@ class Control(EmulatorControl[ModAvdGame, ModAvdDevice]):
     def _update_host(self):
         async def publish(root, progress):
             self._maintenance["progress"] = asdict(progress)
-            self.runtime_changed()
+            config_manager.runtime_committed(self.config)
 
         def settings():
             github = Config.setting.Update.Source == "GitHub"
@@ -439,7 +413,7 @@ class Control(EmulatorControl[ModAvdGame, ModAvdDevice]):
             self._maintenance["update"] = await updater.status(str(root), host=host)
         else:
             raise ValueError("未知 ModAVD 维护操作")
-        self.runtime_changed()
+        config_manager.runtime_committed(self.config)
         return self.maintenance_snapshot
 
     async def component_status(self):
