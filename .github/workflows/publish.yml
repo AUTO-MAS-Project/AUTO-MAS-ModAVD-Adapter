@@ -89,12 +89,12 @@ jobs:
     if: github.event_name == 'pull_request'
     permissions:
       contents: read
-    uses: AUTO-MAS-Project/AUTO-MAS/.github/workflows/plugin-compliance-wheel-reusable.yml@e1c5d21af21e1b1a183a47beda6f652f3d9dc5e0
+    uses: AUTO-MAS-Project/AUTO-MAS/.github/workflows/plugin-compliance-wheel-reusable.yml@e9a55e83ba4d1b3aa9fedf1c4f0dbf2137368943
     with:
       wheel_artifact_name: python-distributions
       expected_wheels: 1
       # 普通 PR 保持 shadow 观察档；与发版前门禁分开控制。
-      host_sha: e1c5d21af21e1b1a183a47beda6f652f3d9dc5e0
+      host_sha: e9a55e83ba4d1b3aa9fedf1c4f0dbf2137368943
       enforcement: shadow
       release_mode: false
 
@@ -104,10 +104,10 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
-    uses: AUTO-MAS-Project/AUTO-MAS/.github/workflows/plugin-compliance-wheel-reusable.yml@e1c5d21af21e1b1a183a47beda6f652f3d9dc5e0
+    uses: AUTO-MAS-Project/AUTO-MAS/.github/workflows/plugin-compliance-wheel-reusable.yml@e9a55e83ba4d1b3aa9fedf1c4f0dbf2137368943
     with:
       wheel_artifact_name: python-distributions
       expected_wheels: 1
-      host_sha: e1c5d21af21e1b1a183a47beda6f652f3d9dc5e0
+      host_sha: e9a55e83ba4d1b3aa9fedf1c4f0dbf2137368943
       enforcement: enforce-new
       release_mode: false

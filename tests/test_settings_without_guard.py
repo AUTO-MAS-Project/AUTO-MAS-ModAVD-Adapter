@@ -1,4 +1,4 @@
-"""ModAVD 不再做配置守卫与稳定模式：只有用户保存设置和任务期望会调 ``modavd set``。
+"""ModAVD 不自动套用用户基准，稳定设置为空；保存和任务期望才调 ``modavd set``。
 
 假的 modavd 照 ModAVD v0.43.0 的 ``--json`` 契约回信封（``internal/emu/types.go`` 的
 ``InstanceInfo`` / ``UpdateResult``、``internal/cli/commands.go`` 的 ``HelpResult``），
@@ -16,11 +16,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
-import pytest
-from auto_mas_core.adapters.game import TRIGGER_TICKET
-from auto_mas_core.devices import EmulatorExpect, EmulatorRuntimePolicy
-
 import mod_avd_adapter.control as control_module
+import pytest
+from auto_mas_core import LockTicket
+from auto_mas_core.adapters.game import TRIGGER_TICKET, DeviceSubscribeError
+from auto_mas_core.devices import EmulatorExpect, EmulatorRuntimePolicy
 from mod_avd_adapter.avd.cli import ModAvdCli, ProcessOutput
 from mod_avd_adapter.avd.manager import AvdManager
 from mod_avd_adapter.control import Control
@@ -261,7 +261,7 @@ def test_manual_open_and_close_never_set(tmp_path, monkeypatch):
     assert config.info.config_guard is True
 
 
-def test_save_settings_writes_without_touching_baselines(tmp_path, monkeypatch):
+def test_save_settings_updates_only_saved_baseline(tmp_path, monkeypatch):
     control, _, fake, config, _, uid = _setup(
         tmp_path, monkeypatch, baselines={"other": {"cpu": 6}}
     )
@@ -272,8 +272,8 @@ def test_save_settings_writes_without_touching_baselines(tmp_path, monkeypatch):
 
     assert fake.sets == [["0", "--cpu", "4"]]
     assert settings.values()["cpu"] == 4
-    assert config.info.baselines == {"other": {"cpu": 6}}
-    assert config.commits == 0
+    assert config.info.baselines == {"other": {"cpu": 6}, str(uid): {"cpu": 4}}
+    assert config.commits == 1
 
 
 def test_expect_backup_and_restore_unchanged(tmp_path, monkeypatch):
@@ -316,14 +316,12 @@ def test_expect_backup_and_restore_unchanged(tmp_path, monkeypatch):
     assert config.info.baselines == before
 
 
-def test_guard_and_stable_mode_entries_fall_back_to_host(tmp_path, monkeypatch):
-    control, backend, fake, config, _, uid = _setup(tmp_path, monkeypatch)
+def test_stable_mode_does_not_change_settings(tmp_path, monkeypatch):
+    control, backend, fake, config, device, uid = _setup(tmp_path, monkeypatch)
     assert config.info.stable_mode is True
+    before = copy.deepcopy(config.info.baselines)
 
-    with pytest.raises(NotImplementedError, match="配置守卫"):
-        asyncio.run(control.capture_baseline(uid, ticket=TRIGGER_TICKET))
-    with pytest.raises(NotImplementedError, match="稳定模式"):
-        asyncio.run(control.apply_stable_mode(uid, ticket=TRIGGER_TICKET))
+    assert asyncio.run(control.apply_stable_mode(uid, ticket=TRIGGER_TICKET)) == []
     for name in (
         "apply_stable_mode",
         "read_stable_mode",
@@ -332,3 +330,36 @@ def test_guard_and_stable_mode_entries_fall_back_to_host(tmp_path, monkeypatch):
     ):
         assert not hasattr(backend, name)
     assert fake.calls == []
+    assert config.info.baselines == before
+    assert config.commits == 0
+    assert device.session.backup == {}
+
+
+def test_stable_mode_rejects_unsubscribed_ticket(tmp_path, monkeypatch):
+    control, _, fake, config, _, uid = _setup(tmp_path, monkeypatch)
+    ticket = LockTicket(mode="s", token=uuid4(), issuer=config.uid, cascade=False)
+
+    with pytest.raises(DeviceSubscribeError):
+        asyncio.run(control.apply_stable_mode(uid, ticket=ticket))
+
+    assert fake.calls == []
+    assert config.commits == 0
+
+
+def test_capture_baseline_uses_real_saved_settings(tmp_path, monkeypatch):
+    control, _, fake, config, _, uid = _setup(
+        tmp_path, monkeypatch, baselines={"other": {"cpu": 2}}
+    )
+    baseline = asyncio.run(control.capture_baseline(uid, ticket=TRIGGER_TICKET))
+
+    assert baseline == {
+        "width": 1920,
+        "height": 1080,
+        "dpi": 280,
+        "cpu": 6,
+        "memoryMb": 6144,
+        "fps": 60,
+    }
+    assert config.info.baselines == {"other": {"cpu": 2}, str(uid): baseline}
+    assert config.commits == 1
+    assert fake.sets == []
