@@ -1,16 +1,19 @@
 <!-- auto-mas:i18n
 {
   "display_name_i18n": {
+    "zh_TW": "ModAVD 模擬器適配",
     "zh_CN": "ModAVD 模拟器适配",
     "en": "ModAVD Adapter",
     "ja": "ModAVD エミュレーター"
   },
   "description_i18n": {
+    "zh_TW": "ModAVD 模擬器生命週期、設定及元件管理",
     "zh_CN": "ModAVD 模拟器生命周期、设置及组件管理",
     "en": "ModAVD device and component management",
     "ja": "ModAVD デバイス管理"
   },
   "tags_i18n": {
+    "zh_TW": ["模擬器"],
     "zh_CN": [
       "模拟器"
     ],
