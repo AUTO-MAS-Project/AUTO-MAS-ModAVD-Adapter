@@ -1,16 +1,25 @@
 <!-- auto-mas:i18n
 {
   "display_name_i18n": {
+    "de_DE": "ModAVD-Adapter",
+    "sv_SE": "ModAVD-adapter",
+    "zh_TW": "ModAVD 模擬器適配",
     "zh_CN": "ModAVD 模拟器适配",
     "en": "ModAVD Adapter",
     "ja": "ModAVD エミュレーター"
   },
   "description_i18n": {
+    "de_DE": "Verwaltet ModAVD-Geräte und -Komponenten.",
+    "sv_SE": "Hantera ModAVD-enheter och -komponenter.",
+    "zh_TW": "ModAVD 模擬器生命週期、設定及元件管理",
     "zh_CN": "ModAVD 模拟器生命周期、设置及组件管理",
     "en": "ModAVD device and component management",
     "ja": "ModAVD デバイス管理"
   },
   "tags_i18n": {
+    "de_DE": ["Emulator"],
+    "sv_SE": ["Emulator"],
+    "zh_TW": ["模擬器"],
     "zh_CN": [
       "模拟器"
     ],
