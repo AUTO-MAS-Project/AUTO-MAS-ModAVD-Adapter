@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from mod_avd_adapter.avd.maafw_extras import (
+from mod_avd_adapter.maafw_extras import (
     avd_extras_supported,
     build_maafw_avd_config,
     modavd_extras_library,

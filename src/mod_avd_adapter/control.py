@@ -6,31 +6,37 @@ import asyncio
 import hashlib
 import os
 import tempfile
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import asdict
+from itertools import count
 from pathlib import Path
 from typing import Any, BinaryIO
 from uuid import UUID
 
 from auto_mas_core import Config, LockTicket, config_manager
-from auto_mas_core.adapters.game import DeviceStatus, DeviceSubscribeError
+from auto_mas_core.adapters.game import (
+    TRIGGER_TICKET,
+    DeviceStatus,
+    DeviceSubscribeError,
+)
 from auto_mas_core.devices import (
     DeviceInfo,
     DeviceRef,
     EmulatorExpect,
-    EmulatorRuntimePolicy,
     InstanceSettings,
     ManagedEmulatorControl,
 )
-from auto_mas_core.host.utils_common_proxy_env import proxy_environment
 from auto_mas_core.utils import file_lock, get_logger
 from PIL import Image
 
-from .avd import updater
-from .avd.components import manager_key_exe
-from .avd.constants import AvdAdbInfo
-from .avd.maafw_extras import avd_extras_supported, build_maafw_avd_config
-from .avd.manager import AvdHostAdb, AvdManager, build_manager, opening_instances
+from . import updater
+from .adb import AvdHostAdb
+from .cli import resolve_cli
 from .config import GAME_TYPE_KEY, ModAvdDevice, ModAvdGame
+from .constants import AvdAdbInfo
+from .driver import ModAvdDriver, instance_details
+from .maafw_extras import avd_extras_supported, build_maafw_avd_config
+from .paths import manager_key_exe, root_from_manager_exe
 
 logger = get_logger("ModAvd 模拟器适配")
 
@@ -40,54 +46,44 @@ class Control(ManagedEmulatorControl[ModAvdGame, ModAvdDevice]):
 
     def __init__(self, config: ModAvdGame | None = None) -> None:
         super().__init__(config=config)
-        self._backend: AvdManager | None = None
+        self._driver: ModAvdDriver | None = None
         self._operation = asyncio.Lock()
         self._resources: dict[UUID, BinaryIO] = {}
         self._maintenance: dict[str, Any] = {}
+        self._progress_seq: Iterator[int] = count(1)
+        self._emit_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None
 
     @property
     def busy(self) -> bool:
         return self._operation.locked()
 
-    async def build_backend(self, policy: EmulatorRuntimePolicy) -> AvdManager:
-        info = self.config.info
-        if info.path is None:
-            raise ValueError("尚未选择 ModAVD 安装")
-        return await build_manager(
-            str(info.path),
-            info.max_wait_time,
-            info.force_kill_on_close,
-            runtime_policy=policy,
-        )
-
-    async def backend(self) -> AvdManager:
-        if self._backend is None:
-            self._backend = await self.build_backend(
-                EmulatorRuntimePolicy(
-                    silence_enabled=lambda: Config.setting.Function.IfSilence,
-                    block_ads_enabled=lambda: Config.setting.Function.IfBlockAd,
-                    resource_path=Config.resource_path,
-                )
-            )
-        return self._backend
-
-    def device(self, uid: UUID) -> ModAvdDevice:
-        device = self.config.devices[uid]
-        return device
+    async def driver(self) -> ModAvdDriver:
+        if self._driver is None:
+            root = self.installation_root(None)
+            cli = await resolve_cli(root)
+            if cli is None:
+                raise RuntimeError(f"找不到 ModAVD 命令行：{root}")
+            if self._driver is None:
+                self._driver = ModAvdDriver(cli)
+        return self._driver
 
     async def _refresh(self) -> None:
-        backend = await self.backend()
-        if updater.update_in_progress(backend.root):
-            # 更新期间返回的是缓存快照，不能据此判断设备被删除或读取实时详情。
+        driver = await self.driver()
+        if updater.update_in_progress(driver.root):
             return
-        devices = await backend.getInfo(None)
+        # 先解析整批 list，再改配置。某一项异常时不能由剩余项推断设备被删除。
+        devices = {
+            str(item["index"]): (driver.device_info(item), instance_details(item))
+            for item in await driver.list_instances()
+        }
         async with config_manager.transaction():
             collection = self.config.devices
             for device in list(collection.values()):
                 if device.info.index not in devices:
                     collection.remove(device.uid)
             await collection.commit()
-            for index, info in devices.items():
+
+            for index, (info, details) in devices.items():
                 device = collection.get(index)
                 if device is None:
                     collection.add(
@@ -98,7 +94,8 @@ class Control(ManagedEmulatorControl[ModAvdGame, ModAvdDevice]):
                                 "name": info.title,
                                 "status": info.status,
                                 "adb_address": info.adb_address,
-                            }
+                            },
+                            "details": details,
                         },
                     )
                     await collection.commit()
@@ -106,19 +103,16 @@ class Control(ManagedEmulatorControl[ModAvdGame, ModAvdDevice]):
                 device.info.name = info.title
                 device.info.status = info.status
                 device.info.adb_address = info.adb_address
+                for field, value in details.items():
+                    setattr(device.details, field, value)
                 await device.commit()
-        for device in self.config.devices.values():
-            values = await backend.read_instance_details(device.info.index)
-            for field, value in values.items():
-                setattr(device.details, field, value)
-            await device.commit()
 
     async def refresh(self) -> None:
         async with self.operation_scope(self._operation):
             await self._refresh()
 
-    async def _acquire_resource(self, uid: UUID) -> None:
-        device = self.device(uid)
+    def _acquire_resource(self, uid: UUID) -> None:
+        device = self.config.devices[uid]
         path = self.config.info.path
         if path is None:
             raise ValueError("尚未配置模拟器管理程序")
@@ -142,13 +136,10 @@ class Control(ManagedEmulatorControl[ModAvdGame, ModAvdDevice]):
             key: value for key, value in settings.values().items() if value is not None
         }
 
-    async def _restore(self, uid: UUID, backup: dict) -> None:
-        await self._write_settings(uid, backup)
-
     async def _retry_restore(self, uid: UUID) -> None:
         device = self.config.devices[uid]
         if device.session.backup:
-            await self._restore(uid, device.session.backup)
+            await self._write_settings(uid, device.session.backup)
             device.session.backup = {}
             await device.commit()
             await config_manager.flush()
@@ -158,12 +149,12 @@ class Control(ManagedEmulatorControl[ModAvdGame, ModAvdDevice]):
     ) -> None:
         if expect is not None and not isinstance(expect, EmulatorExpect):
             raise TypeError("模拟器期望须为 EmulatorExpect")
-        await self._acquire_resource(device_uid)
+        self._acquire_resource(device_uid)
         async with self.operation_scope(self._operation):
-            device = self.device(device_uid)
+            device = self.config.devices[device_uid]
             try:
                 await self._retry_restore(device_uid)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - 恢复失败须保留备份，下一次退订仍可重试
                 logger.warning(f"上次配置仍未恢复，保留备份并继续本轮任务：{error}")
             if expect is not None:
                 if not device.session.backup:
@@ -199,31 +190,31 @@ class Control(ManagedEmulatorControl[ModAvdGame, ModAvdDevice]):
     ) -> None:
         self.check_subscription(device_uid, ticket)
         async with self.operation_scope(self._operation):
-            backend = await self.backend()
-            await self.open_backend(backend, device_uid, package, ticket=ticket)
+            driver = await self.driver()
+            await driver.open(
+                self.config.devices[device_uid].info.index,
+                package or "",
+                window=ticket is TRIGGER_TICKET
+                or not Config.setting.Function.IfSilence,
+                timeout=self.config.info.max_wait_time,
+            )
             await self._refresh()
-
-    async def open_backend(
-        self, backend: AvdManager, uid: UUID, package: str | None, *, ticket: LockTicket
-    ) -> None:
-        from auto_mas_core.adapters.game import TRIGGER_TICKET
-
-        await backend.open(
-            self.device(uid).info.index, package or "", manual=ticket is TRIGGER_TICKET
-        )
 
     async def close(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         self.check_subscription(device_uid, ticket)
         async with self.operation_scope(self._operation):
-            backend = await self.backend()
-            await backend.close(self.device(device_uid).info.index)
+            driver = await self.driver()
+            await driver.close(
+                self.config.devices[device_uid].info.index,
+                force=self.config.info.force_kill_on_close,
+            )
             await self._refresh()
 
     async def _visible(self, uid: UUID, ticket: LockTicket, visible: bool) -> None:
         self.check_subscription(uid, ticket)
         async with self.operation_scope(self._operation):
-            backend = await self.backend()
-            await backend.setVisible(self.device(uid).info.index, visible)
+            driver = await self.driver()
+            await driver.set_visible(self.config.devices[uid].info.index, visible)
             await self._refresh()
 
     async def show(self, device_uid: UUID, *, ticket: LockTicket) -> None:
@@ -234,48 +225,43 @@ class Control(ManagedEmulatorControl[ModAvdGame, ModAvdDevice]):
 
     async def minimize(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         self.check_subscription(device_uid, ticket)
-        async with self.operation_scope(self._operation):
-            await self.window_state(device_uid, minimized=True)
+        raise NotImplementedError("ModAVD 不提供窗口最小化")
 
     async def maximize(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         self.check_subscription(device_uid, ticket)
-        async with self.operation_scope(self._operation):
-            await self.window_state(device_uid, minimized=False)
-
-    async def window_state(self, uid: UUID, *, minimized: bool) -> None:
-        raise NotImplementedError("当前模拟器不提供窗口最小化或最大化能力")
+        raise NotImplementedError("ModAVD 不提供窗口最大化")
 
     async def launch_app(
         self, device_uid: UUID, package: str, *, ticket: LockTicket
     ) -> None:
         self.check_subscription(device_uid, ticket)
-        backend = await self.backend()
-        result = await backend.launch_app(self.device(device_uid).info.index, package)
-        if not result.ok:
-            raise RuntimeError(f"应用启动失败：{result.reason}: {result.detail}")
+        async with self.operation_scope(self._operation):
+            driver = await self.driver()
+            result = await driver.launch_app(
+                self.config.devices[device_uid].info.index, package
+            )
+            if not result.ok:
+                raise RuntimeError(f"应用启动失败：{result.reason}: {result.detail}")
 
     async def open_store(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         self.check_subscription(device_uid, ticket)
-        backend = await self.backend()
-        result = await backend.open_store(self.device(device_uid).info.index)
-        if not result.ok:
-            raise RuntimeError(f"应用商店启动失败：{result.reason}: {result.detail}")
+        raise RuntimeError("应用商店启动失败：no-store")
 
     async def create_instance(
         self, name: str | None = None, *, options: dict[str, int] | None = None
     ) -> UUID:
         async with self.operation_scope(self._operation):
-            backend = await self.backend()
-            index = str(await backend.create_instance(name, **(options or {})))
+            driver = await self.driver()
+            index = await driver.create_instance(name, **(options or {}))
             await self._refresh()
             return self.config.devices[index].uid
 
     async def delete_instance(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         self.check_subscription(device_uid, ticket)
         async with self.operation_scope(self._operation):
-            device = self.device(device_uid)
-            backend = await self.backend()
-            await backend.delete_instance(device.info.index)
+            device = self.config.devices[device_uid]
+            driver = await self.driver()
+            await driver.delete_instance(device.info.index)
             self.config.devices.remove(device_uid)
             await self.config.devices.commit()
 
@@ -284,37 +270,42 @@ class Control(ManagedEmulatorControl[ModAvdGame, ModAvdDevice]):
     ) -> None:
         self.check_subscription(device_uid, ticket)
         async with self.operation_scope(self._operation):
-            backend = await self.backend()
-            await backend.install_apk(self.device(device_uid).info.index, path)
+            driver = await self.driver()
+            await driver.install_apk(self.config.devices[device_uid].info.index, path)
 
     async def overview_statuses(self) -> dict[str, DeviceStatus]:
-        backend = await self.backend()
-        return {idx: info.status for idx, info in (await backend.getInfo(None)).items()}
+        driver = await self.driver()
+        return {
+            str(item["index"]): driver.device_info(item).status
+            for item in await driver.list_instances()
+        }
 
     def supports_preview(self, uid: UUID) -> bool:
         return (self.installation_root(uid) / "extras" / "modavd_extras.dll").is_file()
 
     async def preview_frame(self, uid: UUID) -> Image.Image:
-        backend = await self.backend()
-        return await backend.preview_frame(self.device(uid).info.index)
+        driver = await self.driver()
+        return await driver.preview_frame(self.config.devices[uid].info.index)
 
     async def device_info(self, uid: UUID) -> DeviceInfo:
-        backend = await self.backend()
-        return (await backend.getInfo(self.device(uid).info.index))[
-            self.device(uid).info.index
-        ]
+        driver = await self.driver()
+        return await driver.get_device(self.config.devices[uid].info.index)
 
     def resolve_device(self, uid: UUID) -> DeviceRef:
         return DeviceRef(
-            GAME_TYPE_KEY, str(self.config.info.path), self.device(uid).info.index
+            GAME_TYPE_KEY,
+            str(self.config.info.path),
+            self.config.devices[uid].info.index,
         )
 
     def get_adb_path(self) -> Path | None:
-        return self._backend.get_adb_path() if self._backend is not None else None
+
+        # 脚本通过专用 server 使用自己的 ADB，避免抢占系统的 5037 端口。
+        return None
 
     async def read_settings(self, uid: UUID) -> InstanceSettings:
-        backend = await self.backend()
-        return await backend.read_instance_settings(self.device(uid).info.index)
+        driver = await self.driver()
+        return await driver.read_settings(self.config.devices[uid].info.index)
 
     async def _write_settings(
         self,
@@ -322,9 +313,9 @@ class Control(ManagedEmulatorControl[ModAvdGame, ModAvdDevice]):
         changes: dict[str, int],
         expected: dict[str, int | None] | None = None,
     ) -> dict[str, int]:
-        backend = await self.backend()
-        return await backend.write_instance_settings(
-            self.device(uid).info.index, changes, expected
+        driver = await self.driver()
+        return await driver.write_settings(
+            self.config.devices[uid].info.index, changes, expected
         )
 
     async def write_settings(
@@ -348,96 +339,81 @@ class Control(ManagedEmulatorControl[ModAvdGame, ModAvdDevice]):
         for device in list(self.config.devices.values()):
             if device.session.backup:
                 try:
-                    await self._acquire_resource(device.uid)
+                    self._acquire_resource(device.uid)
                 except DeviceSubscribeError:
                     continue
                 try:
                     await self._on_device_unsubscribed(device.uid)
-                except Exception as error:
+                except Exception as error:  # noqa: BLE001 - 单个实例恢复失败不影响其他实例
                     logger.warning(f"启动恢复失败，留待下次尝试：{error}")
 
-    async def restore_resources(self):
-        await updater.startup(host=self._update_host())
+    async def restore_resources(self) -> None:
+        await updater.recover(self.installation_root(None))
+        try:
+            await self.refresh()
+        except Exception as error:  # noqa: BLE001 - 设备列表暂不可用仍需恢复已有备份
+            logger.warning(f"启动时读取实例失败，保留已登记设备并尝试恢复备份：{error}")
         await self.sweep_backups()
 
-    async def close_resources(self):
-        if self._backend is not None:
-            await self._backend.stop_observers()
+    async def close_resources(self) -> None:
+        if self._driver is not None:
+            await self._driver.watchdogs.close()
 
     @property
     def maintenance_snapshot(self):
         return dict(self._maintenance)
 
-    def _update_host(self):
-        async def publish(root, progress):
-            self._maintenance["progress"] = asdict(progress)
-            config_manager.runtime_committed(self.config)
+    def bind_progress(
+        self,
+        sequence: Iterator[int],
+        emit: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        # 同次启用中控制器可能因安装路径变更而重建，旧消息不能覆盖新快照。
+        self._progress_seq = sequence
+        self._emit_progress = emit
+        self._maintenance["seq"] = next(sequence)
 
-        def settings():
-            github = Config.setting.Update.Source == "GitHub"
-            settings = Config.setting.effective.Update.model_dump(
-                mode="json", context={"audience": "persist"}
-            )
-            return updater.UpdateSettings(
-                source="github" if github else "mirrorchyan",
-                automas_version=Config.VERSION,
-                cdk_dpapi=(
-                    ""
-                    if github
-                    else settings["MirrorChyanCDK"].removeprefix("DPAPI:").strip()
-                ),
-            )
+    async def _publish_progress(self, progress: updater.UpdateProgress) -> None:
+        seq = next(self._progress_seq)
+        data = asdict(progress)
+        self._maintenance.update(progress=data, seq=seq)
+        if self._emit_progress is not None:
+            # 原始错误仅随检查结果回读，不广播 CLI 错误明细。
+            if progress.status == "failed":
+                data = {**data, "message": ""}
+            await self._emit_progress({**data, "seq": seq})
 
-        return updater.UpdateHost(
-            settings=settings,
-            environment=lambda: proxy_environment(Config.proxy),
-            managed_roots=lambda: [self.installation_root(None)],
-            opening_instances=opening_instances,
-            publish_progress=publish,
-        )
-
-    async def maintenance(self, action):
-        root = self.installation_root(None)
-        host = self._update_host()
-        if action == "components":
-            self._maintenance["components"] = await self.component_status()
-        elif action in {"status", "check_update"}:
-            self._maintenance["update"] = await updater.status(
-                str(root), check=action == "check_update", host=host
-            )
-        elif action == "update":
-            self._maintenance["update"] = await updater.update(str(root), host=host)
-            job = updater._runtime(root).job
-            if job is not None:
-                await asyncio.shield(job)
-            self._maintenance["update"] = await updater.status(str(root), host=host)
-        else:
-            raise ValueError("未知 ModAVD 维护操作")
-        config_manager.runtime_committed(self.config)
-        return self.maintenance_snapshot
-
-    async def component_status(self):
-        backend = await self.backend()
-        return await backend._cli.check()
-
-    async def close_all(self):
-        backend = await self.backend()
-        result = await backend._cli.stop_all()
-        if not isinstance(result, dict) or result.get("failed"):
-            raise RuntimeError("部分 ModAVD 实例未能正常关闭")
-        await self.refresh()
-
-    async def search_updates(self):
-        backend = await self.backend()
-        return await backend._cli.update("check")
+    async def maintenance(self, action: str) -> dict:
+        async with self.operation_scope(self._operation):
+            driver = await self.driver()
+            try:
+                if action == "components":
+                    self._maintenance["components"] = await driver.cli.check()
+                elif action in {"status", "check_update"}:
+                    if action == "check_update":
+                        self._maintenance.pop("progress", None)
+                    self._maintenance["update"] = await driver.updater.status(
+                        check=action == "check_update"
+                    )
+                elif action == "update":
+                    self._maintenance.pop("progress", None)
+                    try:
+                        await driver.updater.update(self._publish_progress)
+                    finally:
+                        self._maintenance["update"] = await driver.updater.status()
+                else:
+                    raise ValueError("未知 ModAVD 维护操作")
+            finally:
+                self._maintenance["seq"] = next(self._progress_seq)
+            return self.maintenance_snapshot
 
     async def adb_info(self, uid: UUID) -> AvdAdbInfo:
-        backend = await self.backend()
-        return await backend.adb_info(self.device(uid).info.index)
+        driver = await self.driver()
+        return await driver.adb_info(self.config.devices[uid].info.index)
 
     async def host_adb(self, uid: UUID) -> AvdHostAdb:
-        backend = await self.backend()
-        return await backend.host_adb(self.device(uid).info.index)
+        driver = await self.driver()
+        return await driver.host_adb(self.config.devices[uid].info.index)
 
     async def maafw_adb_extra(self, uid: UUID) -> dict[str, object]:
         info = await self.adb_info(uid)
@@ -452,27 +428,14 @@ class Control(ManagedEmulatorControl[ModAvdGame, ModAvdDevice]):
         return avd_extras_supported(version)
 
     def installation_root(self, uid: UUID | None) -> Path:
-        from .avd.components import root_from_manager_exe
-
         path = self.config.info.path
         if path is None:
             raise ValueError("尚未配置 ModAVD 安装位置")
         return root_from_manager_exe(path)
 
     async def process_env(self, uid: UUID) -> dict[str, str] | None:
-        import os
-
-        from .avd import host
-
-        root = self.installation_root(uid)
-        try:
-            await host.ensure_script_adb_server(root)
-        except host.ScriptAdbPortConflict:
-            raise
-        except Exception:
-            if not host.script_adb_port_known(root):
-                raise
-        return dict(os.environ) | host.script_adb_env(root)
+        driver = await self.driver()
+        return dict(os.environ) | await driver.script_adb.environment()
 
 
 def resolve_installation(raw: str) -> str:

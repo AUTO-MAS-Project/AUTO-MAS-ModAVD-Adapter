@@ -1,0 +1,7 @@
+{
+  "manifestVersion": 1,
+  "pages": {
+    "maintenance": { "web": { "entry": "maintenance.js", "panelApi": 2 } }
+  },
+  "bindings": [{ "surface": "game", "page": "maintenance" }]
+}
