@@ -36,11 +36,12 @@
 # ModAVD 模拟器适配
 
 选择 ModAVD 安装后，由其官方 CLI 管理实例、设置、组件检查与更新。
+需要支持协议 2、`start --launch`、`launch`、`--resolution`、`--timeout` 和指定更新源的 ModAVD。旧版命令行不再适配。
 
 ## 安装与发布
 
 发行包为 `auto-mas-mod-avd-adapter`，插件 ID 为 `mod_avd_adapter`。
-适用于 Python 3.12 和已接入游戏适配插件的 AUTO-MAS 宿主，要求 `auto-mas-core==5.10.0b2.dev3`。
+适用于 Python 3.12，宿主 SDK 版本须与 [pyproject.toml](pyproject.toml) 中的 `auto-mas-core` 依赖一致。
 通过插件市场安装时由宿主提供 core，独立安装时需要提供兼容的 SDK wheel。
 
 首次发布前，在 [PyPI 账户的 Publishing 页面](https://pypi.org/manage/account/publishing/) 登记待定发布者。

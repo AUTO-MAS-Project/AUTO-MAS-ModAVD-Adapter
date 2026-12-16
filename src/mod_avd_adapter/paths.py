@@ -10,19 +10,15 @@
 
 #   AUTO-MAS is distributed in the hope that it will be useful,
 #   but WITHOUT ANY WARRANTY; without even the implied warranty
-#   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See
-#   the GNU Affero General Public License for more details.
+#   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+#   GNU Affero General Public License for more details.
 
 #   You should have received a copy of the GNU Affero General Public License
 #   along with AUTO-MAS. If not, see <https://www.gnu.org/licenses/>.
 
 #   Contact: DLmaster_361@163.com
 
-"""ModAVD 根目录的路径换算：根目录的规范化键、实例锁用的「主管理器程序」路径。
-
-只算路径、不读根目录里的文件：组件齐不齐、版本、端口都问 ModAVD 命令行（``modavd check`` /
-``list``，见 :mod:`.cli`）。
-"""
+"""同一安装目录的身份与配置键。"""
 
 from __future__ import annotations
 
@@ -56,10 +52,3 @@ def manager_key_exe(root: str | Path) -> Path:
 def root_from_manager_exe(manager_exe: str | Path) -> Path:
     """``<根>\\sdk\\emulator\\emulator.exe`` → ``<根>``。"""
     return Path(manager_exe).resolve().parents[2]
-
-
-__all__ = [
-    "manager_key_exe",
-    "root_from_manager_exe",
-    "root_key",
-]

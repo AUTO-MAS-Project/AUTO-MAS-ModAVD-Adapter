@@ -16,14 +16,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
-import mod_avd_adapter.control as control_module
 import pytest
 from auto_mas_core import LockTicket
 from auto_mas_core.adapters.game import TRIGGER_TICKET, DeviceSubscribeError
-from auto_mas_core.devices import EmulatorExpect, EmulatorRuntimePolicy
-from mod_avd_adapter.avd.cli import ModAvdCli, ProcessOutput
-from mod_avd_adapter.avd.manager import AvdManager
+from auto_mas_core.devices import EmulatorExpect
+
+import mod_avd_adapter.control as control_module
+from mod_avd_adapter.cli import ModAvdCli, ProcessOutput
 from mod_avd_adapter.control import Control
+from mod_avd_adapter.driver import ModAvdDriver
 
 _PRESETS = {1080: (1920, 1080, 280), 720: (1280, 720, 240)}
 
@@ -118,23 +119,6 @@ class FakeModAvd:
         command = list(args[args.index("--json") + 1 :])
         self.calls.append(command)
         name, rest = command[0], command[1:]
-        if name == "help":
-            return self._ok(
-                {
-                    "usage": "modavd [--root 目录] [--json] <命令> [参数]",
-                    "commands": [
-                        {
-                            "name": rest[0],
-                            "usage": f"modavd {rest[0]}",
-                            "summary": "",
-                            "details": "",
-                            "options": [
-                                {"flag": "--resolution", "help": "分辨率：1080 / 720"}
-                            ],
-                        }
-                    ],
-                }
-            )
         if name == "info":
             return self._ok(_instance(int(rest[0]), self.config))
         if name == "set":
@@ -186,19 +170,9 @@ def _setup(tmp_path: Path, monkeypatch, *, baselines: dict | None = None):
         devices=_Devices({uid: device}),
     )
     fake = FakeModAvd()
-    backend = AvdManager(
-        exe,
-        300,
-        False,
-        runtime_policy=EmulatorRuntimePolicy(
-            silence_enabled=lambda: True,
-            block_ads_enabled=lambda: False,
-            resource_path=tmp_path,
-        ),
-        cli=ModAvdCli(root, runner=fake.runner),
-    )
+    backend = ModAvdDriver(ModAvdCli(root, runner=fake.runner))
     control = Control(config=config)  # type: ignore[arg-type]
-    control._backend = backend
+    control._driver = backend
 
     @asynccontextmanager
     async def scope(lock: asyncio.Lock):
@@ -236,10 +210,12 @@ def test_manual_open_and_close_never_set(tmp_path, monkeypatch):
     control, backend, fake, config, _, uid = _setup(tmp_path, monkeypatch)
     lifecycle: list[tuple[str, str]] = []
 
-    async def open_(idx, package_name="", *, manual=False):
+    async def open_(idx, package_name="", *, window, timeout):
+        assert window and timeout == 300
         lifecycle.append(("open", idx))
 
-    async def close(idx):
+    async def close(idx, *, force):
+        assert not force
         lifecycle.append(("close", idx))
 
     async def refresh() -> None:
@@ -271,6 +247,7 @@ def test_save_settings_updates_only_saved_baseline(tmp_path, monkeypatch):
     )
 
     assert fake.sets == [["0", "--cpu", "4"]]
+    assert [cmd[0] for cmd in fake.calls] == ["info", "set", "info"]
     assert settings.values()["cpu"] == 4
     assert config.info.baselines == {"other": {"cpu": 6}, str(uid): {"cpu": 4}}
     assert config.commits == 1
