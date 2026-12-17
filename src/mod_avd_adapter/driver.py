@@ -60,7 +60,7 @@ _NEXT_REQUIRED = {
 }
 
 
-def _require_next_components(result: object) -> None:
+def _require_next_components(result: object, *, allows_classic_creation: bool) -> None:
     malformed = "ModAVD 未返回完整的 Android 17 组件状态，请更新或修复 ModAVD。"
     if not isinstance(result, dict):
         raise RuntimeError(malformed)
@@ -110,7 +110,8 @@ def _require_next_components(result: object) -> None:
             if missing
             else ""
         )
-        raise RuntimeError(reason + "。".join(actions) + "，或改选经典 Android 14。")
+        fallback = "，或改选经典 Android 14。" if allows_classic_creation else "。"
+        raise RuntimeError(reason + "。".join(actions) + fallback)
 
 
 def map_status(status: str | None, busy: str | None = "") -> DeviceStatus:
@@ -490,17 +491,27 @@ class ModAvdDriver:
         preset = settings.validate_resolution(resolution)
         try:
             if next_engine:
-                _require_next_components(await self.cli.next_components())
+                _require_next_components(
+                    await self.cli.next_components(),
+                    allows_classic_creation=self.cli.allows_classic_creation,
+                )
             check_result = await self.cli.check(memory=memory)
         except CLIError as error:
             raise map_cli_error(error) from error
         self._check_items(check_result, next_engine=next_engine)
-        if next_engine and any(
-            report.get("kind") == "next" and report.get("ready") is False
+        # A root may be ready because the other engine is installed. Only an
+        # explicit negative report for the chosen engine blocks creation;
+        # older managers without engine_checks keep their root-level check.
+        if any(
+            report.get("kind") == engine and report.get("ready") is False
             for report in check_result.get("engine_checks", [])
         ):
+            if next_engine:
+                raise RuntimeError(
+                    "Android 17 运行环境检查未通过。请在 ModAVD 中检查新引擎运行环境。"
+                )
             raise RuntimeError(
-                "Android 17 运行环境检查未通过。请在 ModAVD 中检查新引擎运行环境。"
+                "Android 14 运行环境未就绪。请在 ModAVD 中检查经典引擎和 Android 14 镜像。"
             )
         try:
             data = await self.cli.create(
