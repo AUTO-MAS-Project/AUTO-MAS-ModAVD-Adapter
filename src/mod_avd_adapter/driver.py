@@ -34,9 +34,11 @@ from .adb import AvdHostAdb, ScriptAdb
 from .applaunch import AppLaunchResult, LaunchReason, launch_result_from_start
 from .cli import CLIError, ModAvdCli, instance_items, map_cli_error
 from .constants import (
+    DEFAULT_CPU,
     DEFAULT_CREATION_ENGINE,
+    DEFAULT_FPS,
+    DEFAULT_MEMORY_MB,
     KEEP_PACKAGES,
-    NEXT_MEMORY_CHOICES_MB,
     RECOMMENDED_MEMORY_MB,
     AvdAdbInfo,
     CreationEngine,
@@ -59,7 +61,7 @@ _NEXT_REQUIRED = {
 
 
 def _require_next_components(result: object) -> None:
-    malformed = "ModAVD 未返回完整的 Android 17 组件状态，请更新或修复 ModAVD，或改选经典 Android 14。"
+    malformed = "ModAVD 未返回完整的 Android 17 组件状态，请更新或修复 ModAVD。"
     if not isinstance(result, dict):
         raise RuntimeError(malformed)
     rows = result.get("components")
@@ -464,18 +466,29 @@ class ModAvdDriver:
         engine: CreationEngine = DEFAULT_CREATION_ENGINE,
     ) -> str:
         """由 CLI 选择空闲编号，预检通过后创建单个实例。"""
-        memory, cores, data_gb = settings.validate_options(
-            memory_mb, cpu, data_partition_gb
-        )
-        refresh = settings.validate_fps(fps)
-        preset = settings.validate_resolution(resolution)
         if updater.update_in_progress(self.root):
             raise RuntimeError("ModAVD 正在更新，更新完再新建实例")
         next_engine = engine == "next"
-        if next_engine and memory not in NEXT_MEMORY_CHOICES_MB:
-            raise ValueError("Android 17 的内存只能选 3 / 4 / 6 GB。5 GB 仅适用于经典 Android 14。")
         try:
-            engine_flag = await self.cli.create_engine_flag(engine)
+            # Before validating local settings or reserving any create slot:
+            # a saved Classic option on a new manager needs an explicit change.
+            await self.cli.create_engine_flag(engine)
+        except CLIError as error:
+            raise map_cli_error(error) from error
+        if next_engine:
+            # The manager owns the allowed Next memory/CPU ranges and frame
+            # rates. Forward exact user values; do not clamp or apply a preset.
+            _, _, data_gb = settings.validate_options(None, None, data_partition_gb)
+            memory = DEFAULT_MEMORY_MB if memory_mb is None else memory_mb
+            cores = DEFAULT_CPU if cpu is None else cpu
+            refresh = DEFAULT_FPS if fps is None else fps
+        else:
+            memory, cores, data_gb = settings.validate_options(
+                memory_mb, cpu, data_partition_gb
+            )
+            refresh = settings.validate_fps(fps)
+        preset = settings.validate_resolution(resolution)
+        try:
             if next_engine:
                 _require_next_components(await self.cli.next_components())
             check_result = await self.cli.check(memory=memory)
@@ -487,7 +500,7 @@ class ModAvdDriver:
             for report in check_result.get("engine_checks", [])
         ):
             raise RuntimeError(
-                "Android 17 运行环境检查未通过。请在 ModAVD 中检查新引擎运行环境，或改选经典 Android 14。"
+                "Android 17 运行环境检查未通过。请在 ModAVD 中检查新引擎运行环境。"
             )
         try:
             data = await self.cli.create(
@@ -497,7 +510,7 @@ class ModAvdDriver:
                 data_gb=data_gb,
                 fps=refresh,
                 resolution=preset,
-                engine=engine_flag,
+                engine=engine,
             )
         except CLIError as error:
             await self._raise_precheck(error, memory, next_engine=next_engine)

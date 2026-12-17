@@ -6,7 +6,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mod_avd_adapter import cli as commands
-from mod_avd_adapter.cli import ModAvdCli, ProcessOutput
+from mod_avd_adapter.cli import CLASSIC_CREATION_REJECTED, CLIError, ModAvdCli, ProcessOutput
+from mod_avd_adapter.config import ModAvdGame
+from mod_avd_adapter.control import Control
 from mod_avd_adapter.driver import ModAvdDriver
 
 
@@ -36,6 +38,7 @@ class FakeManager:
         self.items = []
         self.engine_checks = []
         self.precheck_error = None
+        self.root_info = {}
         self.commands = []
 
     async def __call__(self, argv, *_args, **_kwargs):
@@ -47,10 +50,10 @@ class FakeManager:
         assert "--root" in argv
         if command == ["components", "status", "--engine", "next"]:
             return _ok(self.components)
-        if command in (["check", "--memory", "6144"], ["check", "--memory", "5120"]):
-            return _ok({"items": self.items, "engine_checks": self.engine_checks})
+        if command[0] == "check":
+            return _ok({"items": self.items, "engine_checks": self.engine_checks, **self.root_info})
         if command == ["list"]:
-            return _ok({"instances": []})
+            return _ok({"instances": [], **self.root_info})
         if command[0] == "create":
             if self.precheck_error is not None:
                 return ProcessOutput(
@@ -66,7 +69,9 @@ class FakeManager:
 def driver(tmp_path, monkeypatch):
     manager = FakeManager()
     monkeypatch.setattr(commands, "_wait_start_turn", AsyncMock())
-    cli = ModAvdCli(tmp_path, runner=manager)
+    exe = tmp_path / "fake-modavd.exe"
+    exe.write_bytes(b"fixture only: runner is mocked")
+    cli = ModAvdCli(tmp_path, exe=exe, runner=manager)
     return ModAvdDriver(cli), manager
 
 
@@ -96,14 +101,14 @@ async def test_default_create_requests_next_after_preflight(driver):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("version", "flag"),
-    [("0.50.1", False), ("0.51.0", True), ("v0.53.0+build", True)],
+    [("0.50.1", False), ("0.51.0", True), ("v0.53.9+build", True)],
 )
 async def test_classic_is_explicit_except_on_older_classic_only_release(driver, version, flag):
     adapter, manager = driver
     manager.version = version
     assert await adapter.create_instance(engine="classic") == "6"
     assert [command[0] for command in manager.commands] == [
-        "version", "check", "list", "create"
+        "version", "check", "version", "list", "create"
     ]
     command = manager.commands[-1]
     if flag:
@@ -226,16 +231,128 @@ async def test_invalid_engine_never_calls_modavd(driver):
 
 
 @pytest.mark.asyncio
-async def test_five_gb_requires_classic_without_changing_user_memory(driver):
+async def test_next_custom_resources_are_forwarded_unchanged(driver):
     adapter, manager = driver
-    with pytest.raises(ValueError, match="5 GB 仅适用于经典"):
-        await adapter.create_instance(memory_mb=5120)
-    assert not manager.commands
-    assert await adapter.create_instance(memory_mb=5120, engine="classic") == "6"
+    manager.version = "0.54.0"
+    assert await adapter.create_instance(memory_mb=1536, cpu=3, fps=90) == "6"
+    assert ["check", "--memory", "1536"] in manager.commands
     command = manager.commands[-1]
-    assert command[command.index("--engine") + 1] == "classic"
-    assert command[command.index("--memory") + 1] == "5120"
+    assert command[0] == "create"
+    for flag, value in (("--engine", "next"), ("--memory", "1536"), ("--cpu", "3"), ("--fps", "90")):
+        assert command[command.index(flag) + 1] == value
 
+
+@pytest.mark.asyncio
+async def test_next_keeps_the_managers_custom_memory_error(driver):
+    adapter, manager = driver
+    manager.version = "0.54.0"
+    text = "ModAVD 原文：这个根支持的内存范围是 1024 到 12000 MB"
+    manager.precheck_error = {"code": "invalid_argument", "message": text}
+    with pytest.raises(ValueError) as error:
+        await adapter.create_instance(memory_mb=1536)
+    assert str(error.value) == text
+    assert [cmd[0] for cmd in manager.commands].count("create") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("release", ["0.54.0", "v0.54.0-beta.1+build", "1.0.0"])
+async def test_new_manager_rejects_classic_before_reservation(driver, release):
+    adapter, manager = driver
+    manager.version = release
+    with pytest.raises(ValueError) as error:
+        await adapter.create_instance(engine="classic", memory_mb=5120)
+    assert str(error.value) == CLASSIC_CREATION_REJECTED
+    assert manager.commands == [["version"]]
+    commands._wait_start_turn.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_direct_classic_cli_cannot_bypass_version_gate(driver):
+    adapter, manager = driver
+    manager.version = "0.54.0"
+    with pytest.raises(CLIError) as error:
+        await adapter.cli.create(
+            memory=5120, cpu=6, data_gb=64, fps=60, resolution=1080, engine="classic"
+        )
+    assert (error.value.code, error.value.message) == ("invalid_argument", CLASSIC_CREATION_REJECTED)
+    assert manager.commands == [["version"]]
+    commands._wait_start_turn.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_manager_swap_while_waiting_does_not_dispatch_classic(driver, monkeypatch):
+    adapter, manager = driver
+
+    async def replaced():
+        adapter.cli.exe.write_bytes(b"new manager identity in a mock only")
+        manager.version = "0.54.0"
+
+    monkeypatch.setattr(commands, "_wait_start_turn", AsyncMock(side_effect=replaced))
+    with pytest.raises(CLIError) as error:
+        await adapter.cli.create(
+            memory=5120, cpu=6, data_gb=64, fps=60, resolution=1080, engine="classic"
+        )
+    assert error.value.message == CLASSIC_CREATION_REJECTED
+    assert all(c[0] != "create" for c in manager.commands)
+
+
+def _entry(adapter, engine):
+    game = ModAvdGame.model_validate({"creation": {"engine": engine, "memory_mb": 5120}})
+    control = Control(config=game)
+    control._driver = adapter
+    game._game_control = control
+    return game, control
+
+
+def _ui(game):
+    document = game.model_dump(mode="json", context={"audience": "api"})
+    return {item["field"]: item for item in document["ui"]["hints"]["creation"]}
+
+
+@pytest.mark.asyncio
+async def test_real_sdk_creation_hints_follow_selected_manager(driver):
+    adapter, manager = driver
+    manager.version = "0.53.9"
+    game, _ = _entry(adapter, "next")
+    await adapter.cli.version()
+    assert [item["value"] for item in _ui(game)["engine"]["options"]] == ["next", "classic"]
+    adapter.cli.exe.write_bytes(b"now represents replaced manager with new size")
+    # Stale file identity must not show Classic while a replacement is checked.
+    assert "engine" not in _ui(game)
+    manager.version = "0.54.0"
+    manager.root_info = {"engines": [{
+        "kind": "next",
+        "min_memory_mb": 512,
+        "max_memory_mb": 24576,
+        "min_cpu": 1,
+        "max_cpu": 12,
+        "fps_choices": [24, 30, 60, 90],
+    }]}
+    # The existing list call refreshes identity and obtains the read-only hints.
+    await adapter.cli.list()
+    hints = _ui(game)
+    assert "engine" not in hints
+    assert hints["memory_mb"]["component"] == "number"
+    assert (hints["memory_mb"]["min"], hints["memory_mb"]["max"]) == (512, 24576)
+    assert (hints["cpu"]["min"], hints["cpu"]["max"]) == (1, 12)
+    assert [item["value"] for item in hints["fps"]["options"]] == [24, 30, 60, 90]
+
+
+@pytest.mark.asyncio
+async def test_saved_classic_is_not_rewritten_by_view_or_trigger(driver):
+    adapter, manager = driver
+    manager.version = "0.54.0"
+    game, control = _entry(adapter, "classic")
+    await adapter.cli.version()
+    assert [choice["value"] for choice in _ui(game)["engine"]["options"]] == ["next"]
+    for create in (game.on_create_instance, control.create_instance):
+        with pytest.raises(ValueError) as error:
+            await create()
+        assert str(error.value) == CLASSIC_CREATION_REJECTED
+        saved = game.model_dump(mode="json", context={"audience": "persist"})
+        assert (saved["creation"]["engine"], saved["creation"]["memory_mb"]) == ("classic", 5120)
+    assert manager.commands == [["version"], ["version"], ["version"]]
+    commands._wait_start_turn.assert_not_awaited()
 
 @pytest.mark.asyncio
 async def test_next_honors_its_own_host_readiness(driver):

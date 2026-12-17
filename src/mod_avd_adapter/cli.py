@@ -58,6 +58,11 @@ logger = get_logger("ModAVD CLI")
 CLI_PROTOCOL = 2
 CREATE_ENGINE_FLAG_SINCE = (0, 51, 0)
 NEXT_COMPONENTS_SINCE = (0, 52, 0)
+NEXT_ONLY_SINCE = (0, 54, 0)
+CLASSIC_CREATION_REJECTED = (
+    "新建实例只支持 Android 17，请在插件的新建设置里改成 Android 17。"
+    "已有的 Android 14 实例照常能用。"
+)
 _BUILD_VERSION = re.compile(
     r"v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
 )
@@ -232,7 +237,63 @@ def _forward_progress(
         callback(event)
 
 
-_VERSION_CACHE: dict[str, tuple[int, int, str | None]] = {}
+@dataclass(frozen=True)
+class _ManagerVersion:
+    release: tuple[int, int, int]
+    prerelease: bool
+
+    @property
+    def allows_classic_creation(self) -> bool:
+        return self.release < NEXT_ONLY_SINCE
+
+
+def _manager_version(data: object) -> _ManagerVersion | None:
+    version = data.get("version") if isinstance(data, dict) else None
+    parsed = _BUILD_VERSION.fullmatch(version) if isinstance(version, str) else None
+    if parsed is None:
+        return None
+    return _ManagerVersion(
+        (int(parsed[1]), int(parsed[2]), int(parsed[3])), bool(parsed[4])
+    )
+
+
+@dataclass(frozen=True)
+class NextCreationHints:
+    memory_bounds: tuple[int, int] | None = None
+    cpu_bounds: tuple[int, int] | None = None
+    fps_choices: tuple[int, ...] = ()
+
+    @classmethod
+    def from_root_info(cls, data: object) -> NextCreationHints:
+        # RootInfo.engines intentionally omitted Classic even in older builds;
+        # use it solely as the source of the new engine's resource hints.
+        rows = data.get("engines") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            return cls()
+        caps = next(
+            (row for row in rows if isinstance(row, dict) and row.get("kind") == "next"),
+            None,
+        )
+        if caps is None:
+            return cls()
+
+        def bounds(stem: str) -> tuple[int, int] | None:
+            low, high = caps.get(f"min_{stem}"), caps.get(f"max_{stem}")
+            if type(low) is int and type(high) is int and 0 < low <= high:
+                return low, high
+            return None
+
+        fps = caps.get("fps_choices")
+        valid_fps = isinstance(fps, list) and all(type(v) is int and v > 0 for v in fps)
+        return cls(
+            bounds("memory_mb"),
+            bounds("cpu"),
+            tuple(dict.fromkeys(fps)) if valid_fps else (),
+        )
+
+
+type _ExeIdentity = tuple[str, int, int]
+_VERSION_CACHE: dict[str, tuple[int, int, str | None, _ManagerVersion | None]] = {}
 
 
 def _exe_cache_key(exe: Path) -> tuple[str, int, int]:
@@ -252,6 +313,7 @@ async def resolve_cli(root: str | Path) -> ModAvdCli | None:
     cached = _VERSION_CACHE.get(key)
     if cached is not None and cached[:2] == (size, mtime_ns):
         if cached[2] is None:
+            cli._reported_version = (key, size, mtime_ns), cached[3]
             return cli
         raise ModAvdUnavailable(cached[2])
     try:
@@ -265,9 +327,9 @@ async def resolve_cli(root: str | Path) -> ModAvdCli | None:
     protocol = version.get("protocol")
     if protocol != CLI_PROTOCOL:
         message = f"ModAVD 协议 {protocol} 不受支持，需要协议 {CLI_PROTOCOL}，请更新 ModAVD 或适配插件"
-        _VERSION_CACHE[key] = (size, mtime_ns, message)
+        _VERSION_CACHE[key] = (size, mtime_ns, message, None)
         raise ModAvdUnavailable(message)
-    _VERSION_CACHE[key] = (size, mtime_ns, None)
+    _VERSION_CACHE[key] = (size, mtime_ns, None, _manager_version(version))
     return cli
 
 
@@ -338,6 +400,39 @@ class ModAvdCli:
         self.exe = Path(exe) if exe is not None else self.root / CLI_EXE_RELATIVE_PATH
         self._runner = runner or run_process
         self._raw_runner = raw_runner or run_raw_process
+        self._reported_version: tuple[_ExeIdentity | None, _ManagerVersion | None] = (
+            None, None
+        )
+        self._reported_next_hints: tuple[_ExeIdentity | None, NextCreationHints] = (
+            None, NextCreationHints()
+        )
+
+    def _exe_identity(self) -> _ExeIdentity | None:
+        try:
+            return _exe_cache_key(self.exe)
+        except OSError:
+            return None
+
+    @property
+    def allows_classic_creation(self) -> bool:
+        identity, version = self._reported_version
+        return (
+            identity is not None
+            and identity == self._exe_identity()
+            and version is not None
+            and version.allows_classic_creation
+        )
+
+    @property
+    def next_creation_hints(self) -> NextCreationHints:
+        identity, hints = self._reported_next_hints
+        if identity is not None and identity == self._exe_identity():
+            return hints
+        return NextCreationHints()
+
+    def _record_next_hints(self, identity: _ExeIdentity | None, result: object) -> None:
+        if identity is not None and identity == self._exe_identity():
+            self._reported_next_hints = identity, NextCreationHints.from_root_info(result)
 
     @property
     def executable_available(self) -> bool:
@@ -453,26 +548,30 @@ class ModAvdCli:
         return _parse_envelope(output, allow_nonzero_ok=allow_nonzero_ok)
 
     async def version(self) -> Any:
-        return await self._call("version", include_root=False)
+        identity = self._exe_identity()
+        data = await self._call("version", include_root=False)
+        if identity is not None and identity == self._exe_identity():
+            self._reported_version = identity, _manager_version(data)
+        return data
 
     async def create_engine_flag(self, engine: CreationEngine) -> CreationEngine | None:
-        """Only omit the flag for Classic on a known release that predated it."""
+        """A fresh binary version controls creation, never a cached UI hint."""
         if engine not in ("next", "classic"):
             raise CLIError("invalid_argument", "引擎只能选 next（Android 17）或 classic（Android 14）")
-        data = await self.version()
-        version = data.get("version") if isinstance(data, dict) else None
-        parsed = _BUILD_VERSION.fullmatch(version) if isinstance(version, str) else None
-        if not parsed:
+        version = _manager_version(await self.version())
+        if version is None:
             raise CLIError("unsupported", "无法识别 ModAVD 的版本，无法选择引擎。请更新 ModAVD。")
-        release = tuple(int(part) for part in parsed.groups()[:3])
-        if engine == "next" and release < NEXT_COMPONENTS_SINCE:
+        if engine == "classic":
+            if not version.allows_classic_creation:
+                raise CLIError("invalid_argument", CLASSIC_CREATION_REJECTED)
+            # Known old stable releases only knew Classic and did not expose a flag.
+            if version.release < CREATE_ENGINE_FLAG_SINCE and not version.prerelease:
+                return None
+        elif version.release < NEXT_COMPONENTS_SINCE:
             raise CLIError(
                 "unsupported",
                 "创建 Android 17 需要 ModAVD 0.52.0 或更新版本。请更新 ModAVD，或改选经典 Android 14。",
             )
-        # Old release CLI only knew Classic; never retry a newer failed call with no flag.
-        if engine == "classic" and release < CREATE_ENGINE_FLAG_SINCE and not parsed[4]:
-            return None
         return engine
 
     async def next_components(self) -> Any:
@@ -482,10 +581,21 @@ class ModAvdCli:
         args: list[str] = []
         if memory is not None:
             args.extend(("--memory", str(memory)))
-        return await self._call("check", *args)
+        identity = self._exe_identity()
+        result = await self._call("check", *args)
+        self._record_next_hints(identity, result)
+        return result
 
     async def list(self) -> Any:
-        return await self._call("list")
+        identity = self._exe_identity()
+        result = await self._call("list")
+        if identity is not None and self._reported_version[0] != identity:
+            # Refresh the passive UI hint when an installed binary was replaced.
+            # A failed hint refresh must not change existing instance operations.
+            with suppress(CLIError):
+                await self.version()
+        self._record_next_hints(identity, result)
+        return result
 
     async def info(self, index: str | int) -> Any:
         return await self._call("info", str(index))
@@ -502,8 +612,17 @@ class ModAvdCli:
         data_gb: int,
         fps: int,
         resolution: int,
-        engine: CreationEngine | None,
+        engine: CreationEngine,
     ) -> Any:
+        # Direct callers must not be able to send Classic to a new manager
+        # or omit the flag except on a positively identified old CLI.
+        identity = self._exe_identity()
+        if engine == "classic":
+            flag = await self.create_engine_flag(engine)
+        elif engine == "next":
+            flag = engine
+        else:
+            raise CLIError("invalid_argument", "新建引擎无效")
         args = _settings_args(
             title=title,
             memory=memory,
@@ -512,10 +631,12 @@ class ModAvdCli:
             fps=fps,
             resolution=resolution,
         )
-        if engine is not None:
-            args.extend(("--engine", engine))
         await _wait_start_turn()
         existing = {str(item["index"]) for item in instance_items(await self.list())}
+        if engine == "classic" and identity != self._exe_identity():
+            flag = await self.create_engine_flag(engine)
+        if flag is not None:
+            args.extend(("--engine", flag))
         return await self._call(
             "create",
             *args,

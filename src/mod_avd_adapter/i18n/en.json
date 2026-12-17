@@ -4,7 +4,7 @@
   "plugins.mod_avd_adapter.game.config.info.force_kill_on_close.warning": "May cause emulator data loss",
   "plugins.mod_avd_adapter.game.config.creation.name.tip": "Name of the new instance",
   "plugins.mod_avd_adapter.game.config.creation.engine.label": "Android version",
-  "plugins.mod_avd_adapter.game.config.creation.engine.tip": "Defaults to Android 17. You can also choose classic Android 14.",
+  "plugins.mod_avd_adapter.game.config.creation.engine.tip": "Newer ModAVD versions only create Android 17 instances. Change a saved Android 14 choice here; existing instances stay unchanged.",
   "plugins.mod_avd_adapter.game.config.creation.engine.options.next": "Android 17 (Next)",
   "plugins.mod_avd_adapter.game.config.creation.engine.options.classic": "Android 14 (Classic)",
   "plugins.mod_avd_adapter.game.config.creation.memory_mb.label": "Memory",

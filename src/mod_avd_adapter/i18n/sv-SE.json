@@ -4,7 +4,7 @@
   "plugins.mod_avd_adapter.game.config.info.force_kill_on_close.warning": "Kan orsaka emulator dataförlust",
   "plugins.mod_avd_adapter.game.config.creation.name.tip": "Namn på den nya instansen",
   "plugins.mod_avd_adapter.game.config.creation.engine.label": "Android-version",
-  "plugins.mod_avd_adapter.game.config.creation.engine.tip": "Android 17 är standard. Du kan också välja klassiska Android 14.",
+  "plugins.mod_avd_adapter.game.config.creation.engine.tip": "Nyare ModAVD-versioner skapar bara Android 17. Ändra ett sparat val av Android 14 här. Befintliga instanser ändras inte.",
   "plugins.mod_avd_adapter.game.config.creation.engine.options.next": "Android 17 (Next)",
   "plugins.mod_avd_adapter.game.config.creation.engine.options.classic": "Android 14 (Klassisk)",
   "plugins.mod_avd_adapter.game.config.creation.memory_mb.label": "Minne",

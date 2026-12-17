@@ -4,7 +4,7 @@
   "plugins.mod_avd_adapter.game.config.info.force_kill_on_close.warning": "可能導致模擬器資料丟失",
   "plugins.mod_avd_adapter.game.config.creation.name.tip": "新執行個體的名稱",
   "plugins.mod_avd_adapter.game.config.creation.engine.label": "Android 版本",
-  "plugins.mod_avd_adapter.game.config.creation.engine.tip": "預設 Android 17。也可以選經典 Android 14。",
+  "plugins.mod_avd_adapter.game.config.creation.engine.tip": "新版 ModAVD 只支援新建 Android 17。如果舊設定選了 Android 14，請在這裡改選 Android 17；既有執行個體不變。",
   "plugins.mod_avd_adapter.game.config.creation.engine.options.next": "Android 17（新引擎）",
   "plugins.mod_avd_adapter.game.config.creation.engine.options.classic": "Android 14（經典）",
   "plugins.mod_avd_adapter.game.config.creation.memory_mb.label": "記憶體",

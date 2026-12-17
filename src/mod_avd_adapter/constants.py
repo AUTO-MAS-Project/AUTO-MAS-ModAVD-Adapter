@@ -76,7 +76,6 @@ DEFAULT_CREATION_ENGINE: CreationEngine = "next"
 MemoryMB = Literal[3072, 4096, 5120, 6144]
 CpuCores = Literal[2, 4, 6]
 MEMORY_CHOICES_MB = get_args(MemoryMB)
-NEXT_MEMORY_CHOICES_MB = (3072, 4096, 6144)
 CPU_CHOICES = get_args(CpuCores)
 DEFAULT_MEMORY_MB: MemoryMB = 6144
 DEFAULT_CPU: CpuCores = 6

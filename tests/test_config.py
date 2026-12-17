@@ -8,11 +8,8 @@ from pydantic import ValidationError
 
 from mod_avd_adapter.config import ModAvdGame
 from mod_avd_adapter.constants import (
-    CPU_CHOICES,
     DATA_PARTITION_RANGE_GB,
     DISPLAY_PRESETS,
-    FPS_CHOICES,
-    MEMORY_CHOICES_MB,
 )
 from mod_avd_adapter.paths import manager_key_exe
 from mod_avd_adapter.settings import (
@@ -45,11 +42,11 @@ def test_installation_root_round_trip(tmp_path):
 def test_creation_form_matches_instance_options():
     document = ModAvdGame().model_dump(mode="json", context={"audience": "api"})
     hints = {item["field"]: item for item in document["ui"]["hints"]["creation"]}
+    assert "engine" not in hints
+    for field in ("memory_mb", "cpu", "fps"):
+        assert hints[field]["component"] == "number"
+        assert not hints[field].get("options")
     for field, choices in {
-        "engine": ("next", "classic"),
-        "memory_mb": MEMORY_CHOICES_MB,
-        "cpu": CPU_CHOICES,
-        "fps": FPS_CHOICES,
         "resolution": DISPLAY_PRESETS,
     }.items():
         assert hints[field]["component"] == "select"
@@ -59,7 +56,6 @@ def test_creation_form_matches_instance_options():
     memory, cores, partition = validate_options(None, None, None)
     assert document["creation"] == {
         "name": "",
-        "engine": "next",
         "memory_mb": memory,
         "cpu": cores,
         "data_partition_gb": partition,
@@ -87,12 +83,12 @@ async def test_restore_old_creation_draft_only_replaces_unsupported_values(tmp_p
     try:
         await game.activate()
         defaults = ModAvdGame.Creation()
-        assert game.creation.memory_mb == defaults.memory_mb
+        assert game.creation.memory_mb == 8192
         assert game.creation.data_partition_gb == defaults.data_partition_gb
         assert game.creation.fps == defaults.fps
         assert (game.creation.cpu, game.creation.resolution) == (2, 720)
         with pytest.raises(ValidationError):
-            ModAvdGame.Creation.model_validate({"memory_mb": 8192})
+            ModAvdGame.Creation.model_validate({"memory_mb": "not a number"})
     finally:
         await config_manager.flush()
         config_manager.unregister_root(game)
