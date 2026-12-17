@@ -31,7 +31,7 @@ from PIL import Image
 
 from . import updater
 from .adb import AvdHostAdb
-from .cli import resolve_cli
+from .cli import NextCreationHints, resolve_cli
 from .config import GAME_TYPE_KEY, ModAvdDevice, ModAvdGame
 from .constants import AvdAdbInfo
 from .driver import ModAvdDriver, instance_details
@@ -247,12 +247,26 @@ class Control(ManagedEmulatorControl[ModAvdGame, ModAvdDevice]):
         self.check_subscription(device_uid, ticket)
         raise RuntimeError("应用商店启动失败：no-store")
 
+    @property
+    def allows_classic_creation(self) -> bool:
+        return self._driver is not None and self._driver.cli.allows_classic_creation
+
+    @property
+    def next_creation_hints(self) -> NextCreationHints:
+        if self._driver is not None:
+            return self._driver.cli.next_creation_hints
+        return NextCreationHints()
+
     async def create_instance(
-        self, name: str | None = None, *, options: dict[str, int] | None = None
+        self, name: str | None = None, *, options: dict[str, int | str] | None = None
     ) -> UUID:
+        # The saved engine must not silently become Next merely because an
+        # alternate caller omitted the UI's options payload.
+        chosen = dict(options or {})
+        chosen.setdefault("engine", self.config.creation.engine)
         async with self.operation_scope(self._operation):
             driver = await self.driver()
-            index = await driver.create_instance(name, **(options or {}))
+            index = await driver.create_instance(name, **chosen)
             await self._refresh()
             return self.config.devices[index].uid
 
