@@ -248,7 +248,7 @@ class Control(ManagedEmulatorControl[ModAvdGame, ModAvdDevice]):
         raise RuntimeError("应用商店启动失败：no-store")
 
     async def create_instance(
-        self, name: str | None = None, *, options: dict[str, int] | None = None
+        self, name: str | None = None, *, options: dict[str, int | str] | None = None
     ) -> UUID:
         async with self.operation_scope(self._operation):
             driver = await self.driver()

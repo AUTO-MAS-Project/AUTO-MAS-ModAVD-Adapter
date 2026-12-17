@@ -33,11 +33,82 @@ from . import settings, updater
 from .adb import AvdHostAdb, ScriptAdb
 from .applaunch import AppLaunchResult, LaunchReason, launch_result_from_start
 from .cli import CLIError, ModAvdCli, instance_items, map_cli_error
-from .constants import KEEP_PACKAGES, RECOMMENDED_MEMORY_MB, AvdAdbInfo, InstancePorts
+from .constants import (
+    DEFAULT_CREATION_ENGINE,
+    KEEP_PACKAGES,
+    NEXT_MEMORY_CHOICES_MB,
+    RECOMMENDED_MEMORY_MB,
+    AvdAdbInfo,
+    CreationEngine,
+    InstancePorts,
+)
 from .preview import capture_frame
 from .watchdog import Watchdogs
 
 logger = get_logger("ModAVD 驱动")
+
+# The root-level check can report these for the Classic engine. Next gets its own
+# components/marker verdict and the manager still checks the chosen engine on create.
+_ROOT_ENGINE_CHECKS = {"components", "emulator", "acceleration"}
+_NEXT_REQUIRED = {
+    "platform-tools": "ADB 平台工具",
+    "emulator": "新引擎",
+    "system-image": "Android 17 Google Play 镜像",
+    "kernelsu-next": "随包 KernelSU",
+}
+
+
+def _require_next_components(result: object) -> None:
+    malformed = "ModAVD 未返回完整的 Android 17 组件状态，请更新或修复 ModAVD，或改选经典 Android 14。"
+    if not isinstance(result, dict):
+        raise RuntimeError(malformed)
+    rows = result.get("components")
+    next_info = result.get("next")
+    marker = next_info.get("marker") if isinstance(next_info, dict) else None
+    if (
+        not isinstance(rows, list)
+        or not isinstance(marker, dict)
+        or not isinstance(marker.get("ok"), bool)
+    ):
+        raise RuntimeError(malformed)
+    entries: dict[str, dict[str, Any]] = {}
+    for entry in rows:
+        ident = entry.get("id") if isinstance(entry, dict) else None
+        if (
+            not isinstance(ident, str)
+            or not ident
+            or ident in entries
+            or not isinstance(entry.get("installed"), bool)
+            or not isinstance(entry.get("optional"), bool)
+        ):
+            raise RuntimeError(malformed)
+        entries[ident] = entry
+    missing = {
+        ident: label
+        for ident, label in _NEXT_REQUIRED.items()
+        if not entries.get(ident, {}).get("installed")
+    }
+    for ident, row in entries.items():
+        if ident not in _NEXT_REQUIRED and not row["optional"] and not row["installed"]:
+            name = row.get("name")
+            missing[ident] = name if isinstance(name, str) and name else ident
+    actions = []
+    if not marker["ok"]:
+        detail = marker.get("problem")
+        actions.append(detail if isinstance(detail, str) and detail else "新引擎自编标记未通过校验")
+    if not marker["ok"] or {"emulator", "kernelsu-next"} & missing.keys():
+        actions.append("请更新或重新安装包含新引擎和 KernelSU 的 ModAVD 整包")
+    if {"system-image", "platform-tools"} & missing.keys():
+        actions.append("请在 ModAVD 中补全 Android 17 组件（components fetch --engine next）")
+    if missing and not actions:
+        actions.append("请在 ModAVD 中补全相应组件")
+    if missing or actions:
+        reason = (
+            "缺少或未通过校验的组件：" + "、".join(missing.values()) + "。"
+            if missing
+            else ""
+        )
+        raise RuntimeError(reason + "。".join(actions) + "，或改选经典 Android 14。")
 
 
 def map_status(status: str | None, busy: str | None = "") -> DeviceStatus:
@@ -108,18 +179,22 @@ class ModAvdDriver:
         self.updater = updater.Updater(cli)
         self.script_adb = ScriptAdb(cli)
 
-    async def _raise_precheck(self, error: CLIError, memory: int | None) -> NoReturn:
+    async def _raise_precheck(
+        self, error: CLIError, memory: int | None, *, next_engine: bool = False
+    ) -> NoReturn:
         if error.code == "precheck_failed":
             try:
                 result = await self.cli.check(memory=memory)
             except CLIError:
                 raise map_cli_error(error) from error
-            self._check_items(result)
+            self._check_items(result, next_engine=next_engine)
         raise map_cli_error(error) from error
 
     @staticmethod
-    def _check_items(result: dict) -> None:
+    def _check_items(result: dict, *, next_engine: bool = False) -> None:
         for item in result.get("items", []):
+            if next_engine and item.get("id") in _ROOT_ENGINE_CHECKS:
+                continue
             if item.get("blocking") and item.get("ok") is False:
                 reason = (
                     item.get("reason") or item.get("title") or "ModAVD 开机前检查未通过"
@@ -386,6 +461,7 @@ class ModAvdDriver:
         data_partition_gb: int | None = None,
         fps: int | None = None,
         resolution: int | None = None,
+        engine: CreationEngine = DEFAULT_CREATION_ENGINE,
     ) -> str:
         """由 CLI 选择空闲编号，预检通过后创建单个实例。"""
         memory, cores, data_gb = settings.validate_options(
@@ -395,11 +471,24 @@ class ModAvdDriver:
         preset = settings.validate_resolution(resolution)
         if updater.update_in_progress(self.root):
             raise RuntimeError("ModAVD 正在更新，更新完再新建实例")
+        next_engine = engine == "next"
+        if next_engine and memory not in NEXT_MEMORY_CHOICES_MB:
+            raise ValueError("Android 17 的内存只能选 3 / 4 / 6 GB。5 GB 仅适用于经典 Android 14。")
         try:
+            engine_flag = await self.cli.create_engine_flag(engine)
+            if next_engine:
+                _require_next_components(await self.cli.next_components())
             check_result = await self.cli.check(memory=memory)
         except CLIError as error:
             raise map_cli_error(error) from error
-        self._check_items(check_result)
+        self._check_items(check_result, next_engine=next_engine)
+        if next_engine and any(
+            report.get("kind") == "next" and report.get("ready") is False
+            for report in check_result.get("engine_checks", [])
+        ):
+            raise RuntimeError(
+                "Android 17 运行环境检查未通过。请在 ModAVD 中检查新引擎运行环境，或改选经典 Android 14。"
+            )
         try:
             data = await self.cli.create(
                 title=name,
@@ -408,9 +497,10 @@ class ModAvdDriver:
                 data_gb=data_gb,
                 fps=refresh,
                 resolution=preset,
+                engine=engine_flag,
             )
         except CLIError as error:
-            await self._raise_precheck(error, memory)
+            await self._raise_precheck(error, memory, next_engine=next_engine)
         if not isinstance(data, dict) or not str(data.get("index")).isdecimal():
             raise RuntimeError("modavd create 没有返回实例编号")
         return str(data["index"])

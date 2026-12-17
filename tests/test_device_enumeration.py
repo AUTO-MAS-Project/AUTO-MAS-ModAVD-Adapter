@@ -29,7 +29,9 @@ async def test_create_needs_valid_initial_list(tmp_path, monkeypatch):
     invoke = AsyncMock()
     monkeypatch.setattr(cli, "_call", invoke)
     with pytest.raises(RuntimeError, match="缺少 instances"):
-        await cli.create(memory=6144, cpu=6, data_gb=64, fps=60, resolution=1080)
+        await cli.create(
+            memory=6144, cpu=6, data_gb=64, fps=60, resolution=1080, engine="classic"
+        )
     invoke.assert_not_called()
 
 
@@ -62,7 +64,9 @@ async def test_timeout_never_stops_ambiguous_instances(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cli, "_call", timeout)
     with pytest.raises(TimeoutError):
-        await cli.create(memory=6144, cpu=6, data_gb=64, fps=60, resolution=1080)
+        await cli.create(
+            memory=6144, cpu=6, data_gb=64, fps=60, resolution=1080, engine="classic"
+        )
     stop.assert_not_called()
 
 

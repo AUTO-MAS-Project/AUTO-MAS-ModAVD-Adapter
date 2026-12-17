@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
@@ -40,6 +41,7 @@ from auto_mas_core.devices.process import (
 )
 from auto_mas_core.utils import get_logger
 
+from .constants import CreationEngine
 from .process import (
     STOP_PROCESS_TIMEOUT_SECONDS,
     CLIError,
@@ -54,6 +56,11 @@ from .process import (
 logger = get_logger("ModAVD CLI")
 
 CLI_PROTOCOL = 2
+CREATE_ENGINE_FLAG_SINCE = (0, 51, 0)
+NEXT_COMPONENTS_SINCE = (0, 52, 0)
+_BUILD_VERSION = re.compile(
+    r"v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+)
 CLI_EXE_RELATIVE_PATH = Path("tools") / "modavd.exe"
 DEFAULT_START_TIMEOUT_SECONDS = 300
 CREATE_TIMEOUT_SECONDS = 1200
@@ -448,6 +455,29 @@ class ModAvdCli:
     async def version(self) -> Any:
         return await self._call("version", include_root=False)
 
+    async def create_engine_flag(self, engine: CreationEngine) -> CreationEngine | None:
+        """Only omit the flag for Classic on a known release that predated it."""
+        if engine not in ("next", "classic"):
+            raise CLIError("invalid_argument", "引擎只能选 next（Android 17）或 classic（Android 14）")
+        data = await self.version()
+        version = data.get("version") if isinstance(data, dict) else None
+        parsed = _BUILD_VERSION.fullmatch(version) if isinstance(version, str) else None
+        if not parsed:
+            raise CLIError("unsupported", "无法识别 ModAVD 的版本，无法选择引擎。请更新 ModAVD。")
+        release = tuple(int(part) for part in parsed.groups()[:3])
+        if engine == "next" and release < NEXT_COMPONENTS_SINCE:
+            raise CLIError(
+                "unsupported",
+                "创建 Android 17 需要 ModAVD 0.52.0 或更新版本。请更新 ModAVD，或改选经典 Android 14。",
+            )
+        # Old release CLI only knew Classic; never retry a newer failed call with no flag.
+        if engine == "classic" and release < CREATE_ENGINE_FLAG_SINCE and not parsed[4]:
+            return None
+        return engine
+
+    async def next_components(self) -> Any:
+        return await self._call("components", "status", "--engine", "next")
+
     async def check(self, *, memory: int | str | None = None) -> Any:
         args: list[str] = []
         if memory is not None:
@@ -472,6 +502,7 @@ class ModAvdCli:
         data_gb: int,
         fps: int,
         resolution: int,
+        engine: CreationEngine | None,
     ) -> Any:
         args = _settings_args(
             title=title,
@@ -481,6 +512,8 @@ class ModAvdCli:
             fps=fps,
             resolution=resolution,
         )
+        if engine is not None:
+            args.extend(("--engine", engine))
         await _wait_start_turn()
         existing = {str(item["index"]) for item in instance_items(await self.list())}
         return await self._call(

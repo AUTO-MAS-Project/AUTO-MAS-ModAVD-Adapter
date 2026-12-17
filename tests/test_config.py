@@ -46,6 +46,7 @@ def test_creation_form_matches_instance_options():
     document = ModAvdGame().model_dump(mode="json", context={"audience": "api"})
     hints = {item["field"]: item for item in document["ui"]["hints"]["creation"]}
     for field, choices in {
+        "engine": ("next", "classic"),
         "memory_mb": MEMORY_CHOICES_MB,
         "cpu": CPU_CHOICES,
         "fps": FPS_CHOICES,
@@ -58,12 +59,20 @@ def test_creation_form_matches_instance_options():
     memory, cores, partition = validate_options(None, None, None)
     assert document["creation"] == {
         "name": "",
+        "engine": "next",
         "memory_mb": memory,
         "cpu": cores,
         "data_partition_gb": partition,
         "fps": validate_fps(None),
         "resolution": validate_resolution(None),
     }
+
+
+def test_classic_engine_is_a_valid_creation_setting():
+    creation = ModAvdGame.Creation.model_validate({"engine": "classic"})
+    assert creation.model_dump()["engine"] == "classic"
+    with pytest.raises(ValidationError):
+        ModAvdGame.Creation.model_validate({"engine": "other"})
 
 
 @pytest.mark.asyncio

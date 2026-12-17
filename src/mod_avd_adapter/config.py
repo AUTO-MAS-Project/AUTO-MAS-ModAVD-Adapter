@@ -31,11 +31,13 @@ from pydantic import (
 from .constants import (
     DATA_PARTITION_RANGE_GB,
     DEFAULT_CPU,
+    DEFAULT_CREATION_ENGINE,
     DEFAULT_DATA_PARTITION_GB,
     DEFAULT_FPS,
     DEFAULT_MEMORY_MB,
     DEFAULT_RESOLUTION,
     CpuCores,
+    CreationEngine,
     FrameRate,
     MemoryMB,
     Resolution,
@@ -135,8 +137,11 @@ class ModAvdGame(ManagedEmulatorEntry):
         update: Trigger = Field(default=None, description="更新 ModAVD")
 
     class Creation(ManagedEmulatorEntry.Creation):
+        engine: Annotated[CreationEngine, ui(span=12)] = Field(
+            default=DEFAULT_CREATION_ENGINE, description="Android 版本：17（新引擎）或 14（经典）"
+        )
         memory_mb: Annotated[MemoryMB, ui(span=12)] = Field(
-            default=DEFAULT_MEMORY_MB, description="分配给实例的内存"
+            default=DEFAULT_MEMORY_MB, description="分配给实例的内存（5 GB 仅经典）"
         )
         cpu: Annotated[CpuCores, ui(span=12)] = Field(
             default=DEFAULT_CPU, description="分配给实例的 CPU 核心数"

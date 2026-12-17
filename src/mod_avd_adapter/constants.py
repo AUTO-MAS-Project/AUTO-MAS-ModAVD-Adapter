@@ -71,9 +71,12 @@ LIGHT_LAUNCHER_PACKAGE = "de.jrpie.android.launcher"
 #: 实例可选的内存（MB）与 CPU 核数（预研 §6.15：3 GB 能跑、很紧）。只收这几档，交给 modavd 的
 #: ``create`` / ``set``，开机用多少由 modavd 定。不按游戏自动分配（用户 10-04 定）：一台实例一轮里可能先后跑好几个游戏，
 #: 开机后内存就改不了了。默认 6 核 6 GB，够任何一个游戏用。
+CreationEngine = Literal["next", "classic"]
+DEFAULT_CREATION_ENGINE: CreationEngine = "next"
 MemoryMB = Literal[3072, 4096, 5120, 6144]
 CpuCores = Literal[2, 4, 6]
 MEMORY_CHOICES_MB = get_args(MemoryMB)
+NEXT_MEMORY_CHOICES_MB = (3072, 4096, 6144)
 CPU_CHOICES = get_args(CpuCores)
 DEFAULT_MEMORY_MB: MemoryMB = 6144
 DEFAULT_CPU: CpuCores = 6
