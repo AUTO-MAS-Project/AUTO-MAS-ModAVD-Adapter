@@ -43,7 +43,7 @@ from .constants import (
     CreationEngine,
     Resolution,
 )
-from .paths import manager_key_exe, root_from_manager_exe
+from .paths import manager_key_exe, root_from_manager_exe, root_from_selected_path
 
 if TYPE_CHECKING:
     from .control import Control
@@ -95,10 +95,8 @@ class ModAvdGame(ManagedEmulatorEntry):
         @classmethod
         def _installation_root(cls, value: object) -> object:
             """旧配置和程序内部仍传管理器路径，选择器只处理根目录。"""
-            if isinstance(value, (str, Path)) and Path(value).match(
-                str(manager_key_exe("")), case_sensitive=False
-            ):
-                return root_from_manager_exe(value)
+            if isinstance(value, (str, Path)):
+                return root_from_selected_path(value)
             return value
 
         @field_validator("path")
