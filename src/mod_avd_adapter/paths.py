@@ -72,15 +72,20 @@ def root_from_selected_path(selected: str | Path) -> Path:
     - ``<根>\\sdk\\`` 下的其他文件（新引擎的 ``engine-next\\emulator.exe``、
       ``window\\fishtank.exe``……）：往上找名为 ``sdk`` 的那一级（大小写不敏感），
       它的上一级就是根；
-    - 其他（目录）：本身就是根。
+    - 其他（目录）：本身就是根，哪怕它还不存在（配置允许先填一个以后才装的目录）。
+
+    只有明确是程序（后缀 ``.exe``，或者已存在的文件）时才往上找 ``sdk``，免得
+    ``D:\\Games\\sdk\\NewModAVD`` 这种还没建的目录被认成 ``D:\\Games``。除经典键沿用
+    :func:`root_from_manager_exe` 外，结果都不 ``resolve``，和直接选目录时一致。
     """
     path = Path(selected)
     if is_manager_key(path):
         return root_from_manager_exe(path)
+    if not (path.suffix.casefold() == ".exe" or path.is_file()):
+        return path
     if path.name.casefold() == "modavd.exe":
-        return path.parent.resolve()
-    if not path.is_dir():
-        for parent in path.parents:
-            if parent.name.casefold() == SDK_DIR.casefold():
-                return parent.parent.resolve()
+        return path.parent
+    for parent in path.parents:
+        if parent.name.casefold() == SDK_DIR.casefold():
+            return parent.parent
     return path

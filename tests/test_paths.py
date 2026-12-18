@@ -47,6 +47,16 @@ def test_directory_below_an_sdk_named_folder_is_still_a_root(tmp_path):
     assert resolve_installation(str(root)) == str(manager_key_exe(root))
 
 
+def test_directory_not_created_yet_below_sdk_is_still_the_root(tmp_path):
+    # 配置允许先填一个还没建的安装目录；不能往上找到 sdk 把根认成它的上一级。
+    root = tmp_path / "Games" / "sdk" / "NewModAVD"
+    assert not root.exists()
+    assert root_from_selected_path(root) == root
+    assert resolve_installation(str(root)) == str(manager_key_exe(root))
+    game = ModAvdGame.model_validate({"info": {"path": str(root)}})
+    assert game.info.path == manager_key_exe(root)
+
+
 def test_sdk_search_ignores_case(tmp_path):
     root = tmp_path / "ModAVD"
     selected = root / "SDK" / "Emulator" / "Engine-Next" / "Emulator.EXE"
