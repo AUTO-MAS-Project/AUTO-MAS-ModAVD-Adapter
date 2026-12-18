@@ -52,3 +52,35 @@ def manager_key_exe(root: str | Path) -> Path:
 def root_from_manager_exe(manager_exe: str | Path) -> Path:
     """``<根>\\sdk\\emulator\\emulator.exe`` → ``<根>``。"""
     return Path(manager_exe).resolve().parents[2]
+
+
+def is_manager_key(path: str | Path) -> bool:
+    """是不是管理器键的形状：``<任意>\\sdk\\emulator\\emulator.exe``（大小写不敏感）。"""
+    selected = Path(path)
+    return (
+        selected.name.casefold() == "emulator.exe"
+        and selected.parent.name.casefold() == "emulator"
+        and selected.parent.parent.name.casefold() == SDK_DIR.casefold()
+    )
+
+
+def root_from_selected_path(selected: str | Path) -> Path:
+    """用户在 AUTO-MAS 里选的路径 → ModAVD 安装根目录。
+
+    - 经典管理器键 ``<根>\\sdk\\emulator\\emulator.exe``：照旧往上三级；
+    - ``<根>\\ModAVD.exe``：它所在的目录；
+    - ``<根>\\sdk\\`` 下的其他文件（新引擎的 ``engine-next\\emulator.exe``、
+      ``window\\fishtank.exe``……）：往上找名为 ``sdk`` 的那一级（大小写不敏感），
+      它的上一级就是根；
+    - 其他（目录）：本身就是根。
+    """
+    path = Path(selected)
+    if is_manager_key(path):
+        return root_from_manager_exe(path)
+    if path.name.casefold() == "modavd.exe":
+        return path.parent.resolve()
+    if not path.is_dir():
+        for parent in path.parents:
+            if parent.name.casefold() == SDK_DIR.casefold():
+                return parent.parent.resolve()
+    return path

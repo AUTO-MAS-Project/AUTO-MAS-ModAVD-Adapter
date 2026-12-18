@@ -36,7 +36,12 @@ from .config import GAME_TYPE_KEY, ModAvdDevice, ModAvdGame
 from .constants import AvdAdbInfo
 from .driver import ModAvdDriver, instance_details
 from .maafw_extras import avd_extras_supported, build_maafw_avd_config
-from .paths import manager_key_exe, root_from_manager_exe
+from .paths import (
+    is_manager_key,
+    manager_key_exe,
+    root_from_manager_exe,
+    root_from_selected_path,
+)
 
 logger = get_logger("ModAvd 模拟器适配")
 
@@ -454,9 +459,9 @@ class Control(ManagedEmulatorControl[ModAvdGame, ModAvdDevice]):
 
 def resolve_installation(raw: str) -> str:
     path = Path(raw)
-    if path.name.casefold() == "emulator.exe":
+    if is_manager_key(path):
         return str(path)
-    return str(manager_key_exe(path))
+    return str(manager_key_exe(root_from_selected_path(path)))
 
 
 async def search() -> list[ModAvdGame]:
