@@ -271,7 +271,11 @@ class NextCreationHints:
         if not isinstance(rows, list):
             return cls()
         caps = next(
-            (row for row in rows if isinstance(row, dict) and row.get("kind") == "next"),
+            (
+                row
+                for row in rows
+                if isinstance(row, dict) and row.get("kind") == "next"
+            ),
             None,
         )
         if caps is None:
@@ -401,10 +405,12 @@ class ModAvdCli:
         self._runner = runner or run_process
         self._raw_runner = raw_runner or run_raw_process
         self._reported_version: tuple[_ExeIdentity | None, _ManagerVersion | None] = (
-            None, None
+            None,
+            None,
         )
         self._reported_next_hints: tuple[_ExeIdentity | None, NextCreationHints] = (
-            None, NextCreationHints()
+            None,
+            NextCreationHints(),
         )
 
     def _exe_identity(self) -> _ExeIdentity | None:
@@ -432,7 +438,10 @@ class ModAvdCli:
 
     def _record_next_hints(self, identity: _ExeIdentity | None, result: object) -> None:
         if identity is not None and identity == self._exe_identity():
-            self._reported_next_hints = identity, NextCreationHints.from_root_info(result)
+            self._reported_next_hints = (
+                identity,
+                NextCreationHints.from_root_info(result),
+            )
 
     @property
     def executable_available(self) -> bool:
@@ -557,10 +566,15 @@ class ModAvdCli:
     async def create_engine_flag(self, engine: CreationEngine) -> CreationEngine | None:
         """A fresh binary version controls creation, never a cached UI hint."""
         if engine not in ("next", "classic"):
-            raise CLIError("invalid_argument", "引擎只能选 next（Android 17）或 classic（Android 14）")
+            raise CLIError(
+                "invalid_argument",
+                "引擎只能选 next（Android 17）或 classic（Android 14）",
+            )
         version = _manager_version(await self.version())
         if version is None:
-            raise CLIError("unsupported", "无法识别 ModAVD 的版本，无法选择引擎。请更新 ModAVD。")
+            raise CLIError(
+                "unsupported", "无法识别 ModAVD 的版本，无法选择引擎。请更新 ModAVD。"
+            )
         if engine == "classic":
             if not version.allows_classic_creation:
                 raise CLIError("invalid_argument", CLASSIC_CREATION_REJECTED)

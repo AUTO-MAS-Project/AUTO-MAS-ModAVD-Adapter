@@ -31,15 +31,14 @@ from pydantic import (
 from .constants import (
     CPU_CHOICES,
     DATA_PARTITION_RANGE_GB,
-    FPS_CHOICES,
-    MEMORY_CHOICES_MB,
     DEFAULT_CPU,
     DEFAULT_CREATION_ENGINE,
     DEFAULT_DATA_PARTITION_GB,
     DEFAULT_FPS,
     DEFAULT_MEMORY_MB,
     DEFAULT_RESOLUTION,
-    CpuCores,
+    FPS_CHOICES,
+    MEMORY_CHOICES_MB,
     CreationEngine,
     Resolution,
 )

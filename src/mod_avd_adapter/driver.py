@@ -97,11 +97,15 @@ def _require_next_components(result: object, *, allows_classic_creation: bool) -
     actions = []
     if not marker["ok"]:
         detail = marker.get("problem")
-        actions.append(detail if isinstance(detail, str) and detail else "新引擎自编标记未通过校验")
+        actions.append(
+            detail if isinstance(detail, str) and detail else "新引擎自编标记未通过校验"
+        )
     if not marker["ok"] or {"emulator", "kernelsu-next"} & missing.keys():
         actions.append("请更新或重新安装包含新引擎和 KernelSU 的 ModAVD 整包")
     if {"system-image", "platform-tools"} & missing.keys():
-        actions.append("请在 ModAVD 中补全 Android 17 组件（components fetch --engine next）")
+        actions.append(
+            "请在 ModAVD 中补全 Android 17 组件（components fetch --engine next）"
+        )
     if missing and not actions:
         actions.append("请在 ModAVD 中补全相应组件")
     if missing or actions:
