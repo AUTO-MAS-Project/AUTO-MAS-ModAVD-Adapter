@@ -6,7 +6,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mod_avd_adapter import cli as commands
-from mod_avd_adapter.cli import CLASSIC_CREATION_REJECTED, CLIError, ModAvdCli, ProcessOutput
+from mod_avd_adapter.cli import (
+    CLASSIC_CREATION_REJECTED,
+    CLIError,
+    ModAvdCli,
+    ProcessOutput,
+)
 from mod_avd_adapter.config import ModAvdGame
 from mod_avd_adapter.constants import CPU_CHOICES, FPS_CHOICES, MEMORY_CHOICES_MB
 from mod_avd_adapter.control import Control
@@ -117,12 +122,18 @@ async def test_default_create_requests_next_after_preflight(driver):
         ("0.53.0-rc", True),
     ],
 )
-async def test_classic_is_explicit_except_on_older_classic_only_release(driver, version, flag):
+async def test_classic_is_explicit_except_on_older_classic_only_release(
+    driver, version, flag
+):
     adapter, manager = driver
     manager.version = version
     assert await adapter.create_instance(engine="classic") == "6"
     assert [command[0] for command in manager.commands] == [
-        "version", "check", "version", "list", "create"
+        "version",
+        "check",
+        "version",
+        "list",
+        "create",
     ]
     command = manager.commands[-1]
     if flag:
@@ -133,7 +144,9 @@ async def test_classic_is_explicit_except_on_older_classic_only_release(driver, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version", ["0.50.1", "0.51.1"])
-async def test_old_version_requests_upgrade_or_classic_without_creating(driver, version):
+async def test_old_version_requests_upgrade_or_classic_without_creating(
+    driver, version
+):
     adapter, manager = driver
     manager.version = version
     with pytest.raises(RuntimeError, match=r"0\.52\.0.+经典 Android 14"):
@@ -161,12 +174,19 @@ async def test_unknown_version_never_silently_uses_the_cli_default(driver, versi
         ("platform-tools", "ADB"),
     ],
 )
-async def test_missing_next_requirement_aborts_before_list_or_create(driver, ident, advice):
+async def test_missing_next_requirement_aborts_before_list_or_create(
+    driver, ident, advice
+):
     adapter, manager = driver
-    next(row for row in manager.components["components"] if row["id"] == ident)["installed"] = False
+    next(row for row in manager.components["components"] if row["id"] == ident)[
+        "installed"
+    ] = False
     with pytest.raises(RuntimeError, match=advice):
         await adapter.create_instance()
-    assert manager.commands == [["version"], ["components", "status", "--engine", "next"]]
+    assert manager.commands == [
+        ["version"],
+        ["components", "status", "--engine", "next"],
+    ]
 
 
 @pytest.mark.asyncio
@@ -182,7 +202,10 @@ async def test_missing_next_ksu_row_does_not_use_root_or_classic_ksu(driver):
 @pytest.mark.asyncio
 async def test_bad_next_marker_even_if_emulator_files_are_present(driver):
     adapter, manager = driver
-    manager.components["next"]["marker"] = {"ok": False, "problem": "自编标记与引擎不符"}
+    manager.components["next"]["marker"] = {
+        "ok": False,
+        "problem": "自编标记与引擎不符",
+    }
     with pytest.raises(RuntimeError, match="自编标记与引擎不符"):
         await adapter.create_instance()
     assert len(manager.commands) == 2
@@ -212,10 +235,16 @@ async def test_unscoped_or_invalid_status_does_not_create(driver, components):
 @pytest.mark.asyncio
 async def test_next_still_requires_common_host_checks(driver):
     adapter, manager = driver
-    manager.items = [{"id": "disk", "blocking": True, "ok": False, "reason": "磁盘不足"}]
+    manager.items = [
+        {"id": "disk", "blocking": True, "ok": False, "reason": "磁盘不足"}
+    ]
     with pytest.raises(RuntimeError, match="磁盘不足"):
         await adapter.create_instance()
-    assert [command[0] for command in manager.commands] == ["version", "components", "check"]
+    assert [command[0] for command in manager.commands] == [
+        "version",
+        "components",
+        "check",
+    ]
 
 
 @pytest.mark.asyncio
@@ -232,7 +261,12 @@ async def test_engine_specific_failure_is_preserved_without_retrying_create(driv
     with pytest.raises(RuntimeError, match="Next 硬件加速不可用"):
         await adapter.create_instance()
     assert [command[0] for command in manager.commands] == [
-        "version", "components", "check", "list", "create", "check"
+        "version",
+        "components",
+        "check",
+        "list",
+        "create",
+        "check",
     ]
 
 
@@ -252,7 +286,12 @@ async def test_next_custom_resources_are_forwarded_unchanged(driver):
     assert ["check", "--memory", "1536"] in manager.commands
     command = manager.commands[-1]
     assert command[0] == "create"
-    for flag, value in (("--engine", "next"), ("--memory", "1536"), ("--cpu", "3"), ("--fps", "90")):
+    for flag, value in (
+        ("--engine", "next"),
+        ("--memory", "1536"),
+        ("--cpu", "3"),
+        ("--fps", "90"),
+    ):
         assert command[command.index(flag) + 1] == value
 
 
@@ -289,8 +328,13 @@ async def test_new_manager_rejects_classic_before_reservation(driver, release):
         (None, True),  # pre-engine-check managers: field omitted entirely
         ([{"kind": "next", "ready": False}], True),
         ([{"kind": "classic", "ready": True}, {"kind": "next", "ready": False}], True),
-        ([{"kind": "classic", "ready": False, "missing": ["system-image"]},
-          {"kind": "next", "ready": True}], False),
+        (
+            [
+                {"kind": "classic", "ready": False, "missing": ["system-image"]},
+                {"kind": "next", "ready": True},
+            ],
+            False,
+        ),
     ],
 )
 async def test_legacy_classic_honors_only_its_engine_report(driver, reports, allowed):
@@ -303,7 +347,9 @@ async def test_legacy_classic_honors_only_its_engine_report(driver, reports, all
         assert command[0] == "create"
         assert command[command.index("--engine") + 1] == "classic"
     else:
-        with pytest.raises(RuntimeError, match="Android 14 运行环境未就绪.*Android 14 镜像"):
+        with pytest.raises(
+            RuntimeError, match="Android 14 运行环境未就绪.*Android 14 镜像"
+        ):
             await adapter.create_instance(engine="classic")
         assert [command[0] for command in manager.commands] == ["version", "check"]
         commands._wait_start_turn.assert_not_awaited()
@@ -313,7 +359,9 @@ async def test_legacy_classic_honors_only_its_engine_report(driver, reports, all
 async def test_legacy_classic_still_honors_common_host_check(driver):
     adapter, manager = driver
     manager.engine_checks = [{"kind": "classic", "ready": True}]
-    manager.items = [{"id": "disk", "blocking": True, "ok": False, "reason": "磁盘不足"}]
+    manager.items = [
+        {"id": "disk", "blocking": True, "ok": False, "reason": "磁盘不足"}
+    ]
     with pytest.raises(RuntimeError, match="磁盘不足"):
         await adapter.create_instance(engine="classic")
     assert [command[0] for command in manager.commands] == ["version", "check"]
@@ -325,16 +373,21 @@ async def test_legacy_classic_still_honors_common_host_check(driver):
     ("release", "offers_classic"),
     [("0.53.10", True), ("0.53.0-rc", True), ("0.54.0-rc", False), ("0.54.0", False)],
 )
-async def test_missing_next_image_suggests_only_supported_engine(driver, release, offers_classic):
+async def test_missing_next_image_suggests_only_supported_engine(
+    driver, release, offers_classic
+):
     adapter, manager = driver
     manager.version = release
-    next(row for row in manager.components["components"] if row["id"] == "system-image")[
-        "installed"
-    ] = False
+    next(
+        row for row in manager.components["components"] if row["id"] == "system-image"
+    )["installed"] = False
     with pytest.raises(RuntimeError, match="components fetch --engine next") as error:
         await adapter.create_instance()
     assert ("或改选经典 Android 14" in str(error.value)) is offers_classic
-    assert manager.commands == [["version"], ["components", "status", "--engine", "next"]]
+    assert manager.commands == [
+        ["version"],
+        ["components", "status", "--engine", "next"],
+    ]
     commands._wait_start_turn.assert_not_awaited()
 
 
@@ -346,13 +399,18 @@ async def test_direct_classic_cli_cannot_bypass_version_gate(driver):
         await adapter.cli.create(
             memory=5120, cpu=6, data_gb=64, fps=60, resolution=1080, engine="classic"
         )
-    assert (error.value.code, error.value.message) == ("invalid_argument", CLASSIC_CREATION_REJECTED)
+    assert (error.value.code, error.value.message) == (
+        "invalid_argument",
+        CLASSIC_CREATION_REJECTED,
+    )
     assert manager.commands == [["version"]]
     commands._wait_start_turn.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_manager_swap_while_waiting_does_not_dispatch_classic(driver, monkeypatch):
+async def test_manager_swap_while_waiting_does_not_dispatch_classic(
+    driver, monkeypatch
+):
     adapter, manager = driver
 
     async def replaced():
@@ -369,7 +427,9 @@ async def test_manager_swap_while_waiting_does_not_dispatch_classic(driver, monk
 
 
 def _entry(adapter, engine):
-    game = ModAvdGame.model_validate({"creation": {"engine": engine, "memory_mb": 5120}})
+    game = ModAvdGame.model_validate(
+        {"creation": {"engine": engine, "memory_mb": 5120}}
+    )
     control = Control(config=game)
     control._driver = adapter
     game._game_control = control
@@ -387,19 +447,26 @@ async def test_real_sdk_creation_hints_follow_selected_manager(driver):
     manager.version = "0.53.9"
     game, _ = _entry(adapter, "next")
     await adapter.cli.version()
-    assert [item["value"] for item in _ui(game)["engine"]["options"]] == ["next", "classic"]
+    assert [item["value"] for item in _ui(game)["engine"]["options"]] == [
+        "next",
+        "classic",
+    ]
     adapter.cli.exe.write_bytes(b"now represents replaced manager with new size")
     # Stale file identity must not show Classic while a replacement is checked.
     assert "engine" not in _ui(game)
     manager.version = "0.54.0"
-    manager.root_info = {"engines": [{
-        "kind": "next",
-        "min_memory_mb": 512,
-        "max_memory_mb": 24576,
-        "min_cpu": 1,
-        "max_cpu": 12,
-        "fps_choices": [24, 30, 60, 90],
-    }]}
+    manager.root_info = {
+        "engines": [
+            {
+                "kind": "next",
+                "min_memory_mb": 512,
+                "max_memory_mb": 24576,
+                "min_cpu": 1,
+                "max_cpu": 12,
+                "fps_choices": [24, 30, 60, 90],
+            }
+        ]
+    }
     # The existing list call refreshes identity and obtains the read-only hints.
     await adapter.cli.list()
     hints = _ui(game)
@@ -419,7 +486,9 @@ async def test_legacy_classic_creation_keeps_its_resource_dropdowns(driver):
     hints = _ui(game)
     assert [item["value"] for item in hints["engine"]["options"]] == ["next", "classic"]
     for field, choices in (
-        ("memory_mb", MEMORY_CHOICES_MB), ("cpu", CPU_CHOICES), ("fps", FPS_CHOICES)
+        ("memory_mb", MEMORY_CHOICES_MB),
+        ("cpu", CPU_CHOICES),
+        ("fps", FPS_CHOICES),
     ):
         assert hints[field]["component"] == "select"
         assert [item["value"] for item in hints[field]["options"]] == list(choices)
@@ -437,7 +506,10 @@ async def test_saved_classic_is_not_rewritten_by_view_or_trigger(driver):
             await create()
         assert str(error.value) == CLASSIC_CREATION_REJECTED
         saved = game.model_dump(mode="json", context={"audience": "persist"})
-        assert (saved["creation"]["engine"], saved["creation"]["memory_mb"]) == ("classic", 5120)
+        assert (saved["creation"]["engine"], saved["creation"]["memory_mb"]) == (
+            "classic",
+            5120,
+        )
     assert manager.commands == [["version"], ["version"], ["version"]]
     commands._wait_start_turn.assert_not_awaited()
 
@@ -451,4 +523,8 @@ async def test_next_honors_its_own_host_readiness(driver):
     ]
     with pytest.raises(RuntimeError, match="Android 17 运行环境检查未通过"):
         await adapter.create_instance()
-    assert [command[0] for command in manager.commands] == ["version", "components", "check"]
+    assert [command[0] for command in manager.commands] == [
+        "version",
+        "components",
+        "check",
+    ]
