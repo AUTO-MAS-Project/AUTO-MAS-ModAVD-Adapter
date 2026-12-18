@@ -29,18 +29,21 @@ from pydantic import (
 )
 
 from .constants import (
+    CPU_CHOICES,
     DATA_PARTITION_RANGE_GB,
+    FPS_CHOICES,
+    MEMORY_CHOICES_MB,
     DEFAULT_CPU,
+    DEFAULT_CREATION_ENGINE,
     DEFAULT_DATA_PARTITION_GB,
     DEFAULT_FPS,
     DEFAULT_MEMORY_MB,
     DEFAULT_RESOLUTION,
     CpuCores,
-    FrameRate,
-    MemoryMB,
+    CreationEngine,
     Resolution,
 )
-from .paths import manager_key_exe, root_from_manager_exe
+from .paths import manager_key_exe, root_from_manager_exe, root_from_selected_path
 
 if TYPE_CHECKING:
     from .control import Control
@@ -92,10 +95,8 @@ class ModAvdGame(ManagedEmulatorEntry):
         @classmethod
         def _installation_root(cls, value: object) -> object:
             """旧配置和程序内部仍传管理器路径，选择器只处理根目录。"""
-            if isinstance(value, (str, Path)) and Path(value).match(
-                str(manager_key_exe("")), case_sensitive=False
-            ):
-                return root_from_manager_exe(value)
+            if isinstance(value, (str, Path)):
+                return root_from_selected_path(value)
             return value
 
         @field_validator("path")
@@ -135,14 +136,19 @@ class ModAvdGame(ManagedEmulatorEntry):
         update: Trigger = Field(default=None, description="更新 ModAVD")
 
     class Creation(ManagedEmulatorEntry.Creation):
-        memory_mb: Annotated[MemoryMB, ui(span=12)] = Field(
-            default=DEFAULT_MEMORY_MB, description="分配给实例的内存"
+        # Keep a saved Classic value for old managers and for an explicit
+        # migration prompt, rather than silently coercing it on load.
+        engine: Annotated[CreationEngine, ui(span=12)] = Field(
+            default=DEFAULT_CREATION_ENGINE, description="新建实例的 Android 版本"
         )
-        cpu: Annotated[CpuCores, ui(span=12)] = Field(
-            default=DEFAULT_CPU, description="分配给实例的 CPU 核心数"
+        memory_mb: Annotated[int, ui(span=12)] = Field(
+            default=DEFAULT_MEMORY_MB, strict=True, description="分配给实例的内存（MB）"
         )
-        fps: Annotated[FrameRate, ui(span=12)] = Field(
-            default=DEFAULT_FPS, description="每秒显示的画面帧数"
+        cpu: Annotated[int, ui(span=12)] = Field(
+            default=DEFAULT_CPU, strict=True, description="分配给实例的 CPU 核心数"
+        )
+        fps: Annotated[int, ui(span=12)] = Field(
+            default=DEFAULT_FPS, strict=True, description="每秒显示的画面帧数"
         )
         resolution: Annotated[Resolution, ui(span=12)] = Field(
             default=DEFAULT_RESOLUTION, description="实例的显示分辨率"
@@ -178,6 +184,48 @@ class ModAvdGame(ManagedEmulatorEntry):
         Field(default_factory=Action)
     )
     creation: Creation = Field(default_factory=Creation)  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    @ui_visibility("creation.engine")
+    def _vis_creation_engine(self) -> UiVisibility:
+        control = cast("Control | None", self._game_control)
+        # New managers do not offer an engine choice. Retain a visible,
+        # one-option recovery field only while a saved Classic value remains.
+        if self.creation.engine == "classic" or (
+            control is not None and control.allows_classic_creation
+        ):
+            return UiVisibility.SHOW
+        return UiVisibility.HIDE
+
+    @virtual_field("ui.hints")
+    def _get_ui_hints(self):
+        hints = super()._get_ui_hints()
+        control = cast("Control | None", self._game_control)
+        classic_available = control is not None and control.allows_classic_creation
+        next_hints = control.next_creation_hints if control is not None else None
+        classic = classic_available and self.creation.engine == "classic"
+        for item in hints.get("creation", []):
+            field = item["field"]
+            choices = ()
+            if field == "engine":
+                choices = ("next", "classic") if classic_available else ("next",)
+            elif classic:
+                choices = {
+                    "memory_mb": MEMORY_CHOICES_MB,
+                    "cpu": CPU_CHOICES,
+                    "fps": FPS_CHOICES,
+                }.get(field, ())
+            elif next_hints is not None:
+                if field == "fps":
+                    choices = next_hints.fps_choices
+                elif bounds := {
+                    "memory_mb": next_hints.memory_bounds,
+                    "cpu": next_hints.cpu_bounds,
+                }.get(field):
+                    item["min"], item["max"] = bounds
+            if choices:
+                item["component"] = "select"
+                item["options"] = [{"value": value} for value in choices]
+        return hints
 
     @trigger_field("action.create_instance", finish_on_cancel=True)
     async def on_create_instance(self):
